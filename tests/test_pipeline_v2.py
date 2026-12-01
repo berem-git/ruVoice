@@ -301,6 +301,20 @@ class ReviewFixTests(PlanCase):
         ids = [c["id"] for c in self.p.get("samples")["chars"][0]["items"]]
         self.assertEqual(second[:len(ids)], [dub.line_seed(i, 1, 0) for i in ids])  # те же зёрна, что у полной озвучки
 
+    def test_samples_pick_closest_of_several_variants_like_generation(self):
+        """Проба — не один случайный вариант: столько же вариантов, сколько у полной озвучки, и ближайший к голосу."""
+        self.accept_hero()
+        def embed(items):
+            # второй вариант каждой пачки ближе всего к образцу голоса
+            rows = [[1.0, 0.0] if i % len(items) == 1 else [0.0, 1.0] for i in range(len(items))]
+            return np.asarray(rows, dtype=np.float32)
+        with patch("ruvoice.judge.VE_WEIGHTS", Path(self.tmp.name) / "no-ve.pt"),              patch("ruvoice.judge.ecapa_ready", return_value=True),              patch.object(self.jobs, "_ru_voice", return_value=(np.array([1.0, 0.0], dtype=np.float32), 0.5)),              patch("ruvoice.judge.ecapa_embed", side_effect=embed):
+            self.jobs._do_samples(self.gid)
+        per_line = sum(len(c["texts"]) for c in self.synth_calls) // len(self.p.get("samples")["chars"][0]["items"])
+        self.assertEqual(per_line, dub.CANDIDATES[self.jobs.settings(self.gid)["quality"]])
+        self.assertGreater(per_line, 1)
+        self.assertEqual(self.p.get("samples")["chars"][0]["picked"], [1] * len(self.p.get("samples")["chars"][0]["items"]))
+
     def test_samples_api_sends_next_variant(self):
         from fastapi import FastAPI
         from fastapi.testclient import TestClient

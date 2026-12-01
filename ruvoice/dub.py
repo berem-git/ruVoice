@@ -1860,6 +1860,12 @@ class DubJobs:
         src = plan["source"]
         outs = []
         ref = self.line_ref(p, lines[0], plan) if lines else None
+        note = (p.get("char_notes") or {}).get(char)
+        # Как полная озвучка: несколько вариантов реплики, берётся ближайший к постоянному голосу персонажа.
+        # Иначе проба — один случайный вариант и звучит иначе, чем потом в игре.
+        n_cand = CANDIDATES.get(self.settings(gid)["quality"], 3) if src in ("ru", "custom") else 1
+        centre = self._ru_voice(p, char, plan["timbre"], ref)[0] if n_cand > 1 and judge.ecapa_ready() else None
+        picked = []
         for l in lines:  # по одной: у каждой реплики своя подача под эмоцию оригинала
             params = {"speaker": ref.get("speaker"), **self._style_params(p, l, src)}
             deliv = (l["info"] or {}).get("delivery") or {}
@@ -1867,12 +1873,19 @@ class DubJobs:
             if src == "ru":
                 params["temperature"] = 0.75 + 0.05 * min(3, int(deliv.get("intensity") or 0))
                 params["subtalker_dosample"] = False
-            outs += tts.synthesize(src, [text], [ref], [max((l["duration"] or 2) * 2, 3) + len(l["ru"]) * 0.03], params,
+            count = n_cand if centre is not None else 1
+            cands = tts.synthesize(src, [text] * count, [ref] * count,
+                                   [max((l["duration"] or 2) * 2, 3) + len(l["ru"]) * 0.03] * count, params,
                                    seed=line_seed(l["id"], take, 0) if seed is None else seed)
+            voiced = [self._apply_voice(p, l, plan, w, r, note) for w, r in cands]
+            best = 0
+            if len(voiced) > 1:
+                best = int(np.argmax(judge.ecapa_embed(voiced) @ centre))
+            picked.append(best)
+            outs.append(voiced[best])
+        self._last_render_picked = picked
         files, sims = [], []
-        note = (p.get("char_notes") or {}).get(char)
         for l, (wav, sr) in zip(lines, outs):
-            wav, sr = self._apply_voice(p, l, plan, wav, sr, note)
             if not dry:
                 orig, osr = audio.read(p.dir / l["orig"])
                 wav, _ = self._fit_line(p, l, wav, sr, orig, osr, self.settings(gid)["max_speedup"])
@@ -1989,6 +2002,7 @@ class DubJobs:
                 continue
             result["chars"].append({"id": c["id"], "name": c["name"], "similarity": sim, "trained": plan["timbre"],
                                     "source": plan["source"], "reason": plan["reason"], "reference_policy": REFERENCE_POLICY,
+                                    "picked": list(getattr(self, "_last_render_picked", [])),
                                     "items": [{"id": l["id"], "ru": l["ru"], "en": l["en"], "file": f}
                                               for l, f in zip(lines, files)]})
         if only_char:  # сохранить порядок главных персонажей
