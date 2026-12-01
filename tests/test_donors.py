@@ -56,10 +56,11 @@ class PickTests(unittest.TestCase):
         self.assertEqual(donors.gender_for(140.0), "male")
         self.assertIsNone(donors.gender_for(0.0))
 
-    def test_bank_pitches_are_plausible(self):
-        for d in donors.load():
-            self.assertLess(d["f0"], 330, f"{d['id']}: высота {d['f0']} Гц — ошибка на октаву")
-            self.assertGreater(d["f0"], 70, d["id"])
+    def test_adult_woman_never_gets_octave_higher_donor(self):
+        """Клэр (205 Гц): донор в пределах четырёх полутонов, а не высокий «детский» голос 400+ Гц."""
+        bank = donors.load()
+        chosen = donors.by_id(bank, donors.pick(bank, 205.0, None, None))
+        self.assertLess(abs(12 * math.log2(chosen["f0"] / 205.0)), 4.0, chosen["id"])
 
     def test_pick_falls_back_to_three_closest_when_no_band(self):
         self.assertEqual(donors.pick(self.bank, 400.0, np.array([1.0, 0.0]), embed_by_name), "f220")  # женский пул
@@ -120,19 +121,38 @@ class AssignedTests(unittest.TestCase):
         self.assertEqual(first["id"], "m150")
         self.assertEqual(first["pitch"], round(12 * math.log2(145 / 150)))
         self.assertFalse(first["manual"])
-        self.jobs.profile_f0.return_value = 300.0
+        self.jobs.profile_f0.return_value = 160.0  # уточнённая высота в пределах полосы — донор не меняется
         self.assertEqual(donors.assigned(self.jobs, self.p, "hero")["id"], "m150")
+        self.jobs.profile_f0.return_value = 300.0
         manual = donors.set_manual(self.jobs, self.p, "hero", "f220")
         self.assertEqual((manual["id"], manual["manual"], manual["pitch"]), ("f220", True, round(12 * math.log2(300 / 220))))
         self.assertEqual(donors.assigned(self.jobs, self.p, "hero")["id"], "f220")
         with self.assertRaises(ValueError):
             donors.set_manual(self.jobs, self.p, "hero", "nope")
 
+    def test_auto_donor_an_octave_off_is_repicked(self):
+        """Донор, закреплённый по ошибочной высоте из банка (Клэр и f_high_young), подбирается заново."""
+        self.p.set("donors", {"heroine": {"id": "m110", "pitch": 0, "picked_at": 1, "manual": False, "audition": 1}})
+        self.jobs.profile_f0.return_value = 220.0
+        self.assertEqual(donors.assigned(self.jobs, self.p, "heroine")["id"], "f220")
+
     def test_assigned_without_profile_uses_first_male(self):
         self.jobs.profile_f0.return_value = 0.0
         self.jobs.character_profile.return_value = None
         self.assertEqual(donors.assigned(self.jobs, self.p, "npc")["id"], "m110")
 
+
+class BankPitchTests(unittest.TestCase):
+    def test_manifest_pitch_matches_calm_clip(self):
+        """Высота в манифесте — та, что звучит в образце: иначе персонажу достаётся голос на октаву выше."""
+        import librosa
+        from ruvoice import audio
+        for d in donors.load():
+            wav, sr = audio.read(donors.clip_path(d, "calm"))
+            wav = librosa.resample(np.asarray(wav, dtype=np.float32), orig_sr=sr, target_sr=16000)[:16000 * 8]
+            measured = float(np.median(librosa.yin(wav, fmin=60, fmax=600, sr=16000)))
+            with self.subTest(donor=d["id"]):
+                self.assertLess(abs(12 * math.log2(measured / d["f0"])), 2.0, f"{d['id']}: {measured:.0f} Гц, в манифесте {d['f0']}")
 
 if __name__ == "__main__":
     unittest.main()

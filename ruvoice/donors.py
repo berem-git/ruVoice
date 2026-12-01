@@ -15,6 +15,7 @@ import numpy as np
 BANK_DIR = Path(__file__).parent / "donors"
 STYLES = ("calm", "angry", "sad")
 BAND_SEMITONES = 4.0     # кандидаты — доноры в пределах стольких полутонов от голоса персонажа
+REPICK_SEMITONES = 6.0   # закреплённый автоматически донор дальше этого от голоса персонажа подбирается заново
 _STYLE_BY_EMOTION = {"angry": "angry", "disgust": "angry", "sad": "sad", "fearful": "sad"}
 _emb_cache: dict[str, np.ndarray] = {}
 
@@ -126,9 +127,11 @@ def assigned(jobs, p, char: str) -> dict:
     table = dict(p.get("donors") or {})
     bank = load()
     cur = table.get(char)
-    if cur and by_id(bank, cur.get("id")):
-        return cur
     f0 = float(jobs.profile_f0(p, char) or 0.0)
+    known = by_id(bank, (cur or {}).get("id"))
+    if known and (cur.get("manual") or not f0 or not known.get("f0")
+                  or _semitones(f0, known["f0"]) <= REPICK_SEMITONES):
+        return cur
     emb = _profile_embedding(jobs, p, char)
     from . import judge
     donor_id = pick(bank, f0, emb, lambda path: judge.ecapa_embed([str(path)])[0])
