@@ -680,7 +680,7 @@ def create_router(lib: Library, dub: DubJobs) -> APIRouter:
     @r.post("/projects/{gid:path}/settings")
     def settings(gid: str, body: dict):
         _project(gid)
-        return dub.save_settings(gid, body)
+        return dub.save_settings(gid, body, user=True)
 
     @r.patch("/projects/{gid:path}/character")
     def edit_char(gid: str, id: str, body: CharEdit):

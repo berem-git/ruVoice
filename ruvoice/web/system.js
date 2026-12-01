@@ -28,29 +28,6 @@ function systemPanel(sys) {
   if (!sys) return h("p", { class: "muted" }, "Нет данных о системе");
   const a = sys.accel || {}, m = sys.models, rec = m.recommendation, dl = m.download;
   const isAmd = a.vendor === "amd";
-  const variantSel = h("select", { onchange: async e => {
-      await api("POST", "/api/system/accel", { variant: e.target.value });
-      alert("Сохранено. Перезапустите программу, чтобы применить.");
-    } },
-    h("option", { value: "auto", selected: a.preferred === "auto" }, "Авто"),
-    Object.entries(sys.variants).map(([k, v]) => h("option", { value: k, selected: a.preferred === k, disabled: !(a.installed || []).includes(k) },
-      v + ((a.installed || []).includes(k) ? "" : " (не установлено)"))));
-
-  const tierCard = ([id, t]) => {
-    const missing = t.models.filter(k => !m.models[k].present);
-    const missingGb = missing.reduce((s, k) => s + m.models[k].size_gb, 0);
-    const isRec = rec?.tier === id;
-    return h("div", { class: `tier ${isRec ? "recommended" : ""} ${t.installed ? "installed" : ""}` },
-      h("div", { class: "tier-head" }, h("b", {}, t.name), isRec && h("span", { class: "pill" }, "Рекомендуем"), t.installed && h("span", { class: "pill ok" }, "✓ Установлен")),
-      h("div", { class: "muted small" }, t.needs),
-      h("p", {}, t.desc),
-      h("ul", { class: "models" }, t.models.map(k => h("li", {}, m.models[k].present ? "✓ " : "○ ", m.models[k].name,
-        h("span", { class: "muted small" }, ` · ${m.models[k].size_gb} ГБ`)))),
-      h("div", { class: "row" },
-        t.installed ? h("span", { class: "muted small" }, `Всего ${t.total_gb} ГБ на диске`)
-          : h("button", { class: `btn ${isRec ? "primary" : ""}`, disabled: dl.running, onclick: () => installTier(id) }, `Установить (${missingGb.toFixed(1)} ГБ)`)));
-  };
-
   const progress = dl.running && h("div", { class: "dl" },
     h("div", { class: "row" }, h("span", { class: "spinner" }), h("span", {}, dl.message),
       dl.queue.length ? h("span", { class: "muted small" }, `· в очереди ещё ${dl.queue.length}`) : ""),
@@ -60,8 +37,6 @@ function systemPanel(sys) {
     h("h3", {}, "Железо"),
     h("p", {}, hardwareLine(a)),
     a.torch && h("p", { class: "muted small" }, `Ускоритель: ${a.variant_name} · PyTorch ${a.torch}`),
-    h("details", { class: "advanced" }, h("summary", { class: "muted small" }, "Принудительный режим (только если что-то не работает)"),
-      h("label", {}, "Считать на ", variantSel)),
     isAmd && !(a.installed || []).includes("rocm") && h("div", { class: "callout warn" },
       h("p", {}, a.amd?.family === "rdna2"
         ? `Обнаружена ${(a.gpus || []).join(", ")}. ${a.amd.note}`
@@ -76,38 +51,18 @@ function systemPanel(sys) {
     h("h3", {}, "Нейросети"),
     rec?.no_gpu ? h("div", { class: "callout bad" }, h("p", {}, "Видеокарта для нейросетей не найдена — озвучка недоступна."), rec.warnings.map(w => h("p", { class: "small" }, "⚠ ", w)))
     : rec ? h("div", { class: `callout ${rec.missing.length ? "warn" : "good"}` },
-      h("p", {}, `Под ваше железо (${rec.why}) подходит набор `, h("b", {}, `«${rec.name}»`), ". ",
-        rec.missing.length ? `Не хватает ${rec.missing.length} из ${rec.models.length} моделей — ${rec.missing_gb} ГБ.` : "Он установлен полностью."),
+      h("p", {}, rec.missing.length ? `Для озвучки на максимальном качестве не хватает ${rec.missing.length} из ${rec.models.length} нейросетей — ${rec.missing_gb} ГБ.` : "Все нейросети установлены."),
       rec.warnings.map(w => h("p", { class: "small" }, "⚠ ", w)),
-      rec.missing.length > 0 && h("button", { class: "btn primary", disabled: dl.running, onclick: () => installTier(rec.tier) }, `Установить набор «${rec.name}»`))
+      rec.missing.length > 0 && h("button", { class: "btn primary", disabled: dl.running, onclick: () => installTier(rec.tier) }, `Скачать нейросети (${rec.missing_gb} ГБ)`))
       : h("p", { class: "muted" }, "Определяем железо…"),
     progress,
     dl.error && h("p", { class: "error" }, dl.error),
-    h("div", { class: "tiers" }, Object.entries(m.tiers).map(tierCard)),
-    Object.keys(m.addons || {}).length > 0 && h("h3", {}, "Дополнения"),
-    h("div", { class: "tiers" }, Object.entries(m.addons || {}).map(([id, t]) => h("div", { class: `tier ${t.installed ? "installed" : ""}` },
-      h("div", { class: "tier-head" }, h("b", {}, t.name), t.installed && h("span", { class: "pill ok" }, "✓ Установлено")),
-      h("p", {}, t.desc),
-      h("ul", { class: "models" }, t.models.map(k => h("li", {}, m.models[k].present ? "✓ " : "○ ", m.models[k].name, h("span", { class: "muted small" }, ` · ${m.models[k].size_gb} ГБ`)))),
-      h("div", { class: "row" }, t.installed ? h("span", { class: "muted small" }, `${t.total_gb} ГБ на диске`)
-        : h("button", { class: "btn", disabled: dl.running, onclick: () => installTier(id) }, `Установить (${t.missing_gb} ГБ)`))))),
     h("p", { class: "muted small" }, `Свободно на диске: ${m.disk_free_gb} ГБ. Модели лежат в папке models — при копировании программы они переносятся вместе с ней.`),
-
-    h("details", {}, h("summary", {}, "Все модели по отдельности"),
-      h("table", { class: "models-table" }, h("tbody", {}, Object.entries(m.models).map(([k, mm]) => h("tr", {},
-        h("td", {}, mm.present ? "✓" : "○"), h("td", {}, mm.name), h("td", { class: "num" }, `${mm.size_gb} ГБ`),
-        h("td", {}, mm.present
-          ? h("button", { class: "btn subtle small", disabled: dl.running, onclick: () => deleteModel(k, mm.name) }, "Удалить")
-          : h("button", { class: "btn small", disabled: dl.running, onclick: () => installKeys([k]) }, "Скачать"))))))),
-
-    h("h3", {}, "Среды движков"),
-    enginesPanel(sys.engine_envs),
 
     h("h3", {}, "Место на диске"),
     storagePanel(sys.storage),
 
-    h("h3", {}, "Инструменты"),
-    h("ul", { class: "models" }, Object.entries(sys.tools).map(([k, v]) => h("li", {}, v ? "✓ " : "✗ ", k))));
+  );
 }
 
 // Среды движков (перенос тембра RVC, OmniVoice, VoxCPM2): ставятся из программы, ход виден здесь
@@ -182,7 +137,7 @@ function storagePanel(st) {
   const row = (label, gb, extra) => h("tr", {}, h("td", {}, label), h("td", { class: "num" }, `${gb} ГБ`), h("td", {}, extra || ""));
   return h("div", {},
     h("table", { class: "chars" }, h("tbody", {},
-      row("Нейросети (models)", st.models_gb, h("span", { class: "muted small" }, "удалять по одной — в списке ниже")),
+      row("Нейросети (models)", st.models_gb, ""),
       row("Среда и PyTorch (runtime)", st.runtime_gb),
       row("Инструменты (tools)", st.tools_gb),
       row("Проекты озвучки (data\\projects)", st.projects_gb),

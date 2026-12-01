@@ -27,6 +27,11 @@ _cache = {"t": 0.0, "level": "full"}
 
 
 def level() -> str:
+    """Всегда полная нагрузка: выбор «сколько стараться» убран, озвучка идёт на максимуме."""
+    return "full"
+
+
+def _saved_level() -> str:
     now = time.time()
     if now - _cache["t"] > 2:
         try:

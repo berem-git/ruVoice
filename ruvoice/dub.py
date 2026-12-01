@@ -50,7 +50,9 @@ DEFAULT_SETTINGS = {
     "after_install": "minimum",  # после установки: minimum — удалить оригиналы, пробы и стенд (их можно вернуть); keep — оставить всё
     "event_gap": 0.3,            # пауза (с) из оригинала после смеха/вздоха перед русской речью
 }
-SETTINGS_VERSION = 4
+SETTINGS_VERSION = 5
+# Что пользователь выбирает в студии; остальное — технические настройки, всегда на максимуме качества
+USER_SETTINGS = {"glossary", "text_source", "translate_missing", "auto_install"}
 REFERENCE_POLICY = 3
 DEFAULT_SOURCE = "ru"            # умолчания «auto» — уточняются по стенду движков (спецификация, раздел 8)
 DEFAULT_CLONE = "ru"
@@ -192,13 +194,16 @@ class DubJobs:
         if version < SETTINGS_VERSION:
             drop = {"translate_missing"} if version < 2 else set()
             stored = {k: v for k, v in stored.items() if k in DEFAULT_SETTINGS and k not in drop}
-            if stored.get("episodic_mode") == "clone":
-                stored["episodic_mode"] = "donor"
+            if version < 5:  # с 5-й версии технические настройки не выбираются: старые значения — к максимуму
+                stored = {k: v for k, v in stored.items() if k in USER_SETTINGS}
             stored["_v"] = SETTINGS_VERSION
             self.project(gid).set("settings", stored)
         return {**DEFAULT_SETTINGS, **{k: v for k, v in stored.items() if k in DEFAULT_SETTINGS}}
 
-    def save_settings(self, gid: str, values: dict):
+    def save_settings(self, gid: str, values: dict, user: bool = False):
+        """user=True — из студии: принимаются только USER_SETTINGS."""
+        if user:
+            values = {k: v for k, v in values.items() if k in USER_SETTINGS}
         s = self.settings(gid)
         s.update({k: v for k, v in values.items() if k in DEFAULT_SETTINGS})
         self.project(gid).set("settings", {**s, "_v": SETTINGS_VERSION})
@@ -1919,6 +1924,12 @@ class DubJobs:
             report(f"Голоса RE Engine: уточнено реплик {moved}, цельных сцен оставлено в оригинале {scenes}")
         s = self.settings(gid)
         if timbre.level(s):
+            if not engines.rvc_available():
+                from .engines import install as engine_install
+                try:  # среда тембра ставится сама: выбора движков в студии нет
+                    engine_install.install("rvc", lambda m: report(f"Перенос тембра: {m}"))
+                except Exception as e:
+                    print(f"среда тембра не установилась: {e}")
             if not engines.rvc_available():
                 report("Перенос тембра не установлен — главные персонажи пойдут быстрым путём")
             else:

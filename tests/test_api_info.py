@@ -33,6 +33,16 @@ class ProjectInfoTests(PlanCase):
         self.client.__exit__(None, None, None)
         super().tearDown()
 
+    def test_settings_api_accepts_only_user_choices(self):
+        before = self.jobs.settings(self.gid)
+        res = self.client.post(f"/api/projects/{self.gid}/settings",
+                               json={"glossary": "Leon = Леон", "quality": "fast", "timbre_level": "off", "effects_mode": "dry"})
+        self.assertEqual(res.status_code, 200, res.text)
+        s = self.jobs.settings(self.gid)
+        self.assertEqual(s["glossary"], "Leon = Леон")
+        for key in ("quality", "timbre_level", "effects_mode"):
+            self.assertEqual(s[key], before[key], key)
+
     def test_info_reports_purge_estimate_and_state(self):
         res = self.client.get(f"/api/projects/{self.gid}")
         self.assertEqual(res.status_code, 200, res.text)

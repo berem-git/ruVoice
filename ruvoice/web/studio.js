@@ -132,13 +132,7 @@ function accelChip() {
 }
 
 function powerControl() {
-  const p = window.systemInfo?.power;
-  if (!p) return "";
-  return h("label", { class: "power", title: "Сколько ресурсов компьютера отдавать озвучке. Можно менять в любой момент — подействует со следующей пачки работы." },
-    accelChip(), " ",
-    "Нагрузка на систему ",
-    h("select", { onchange: async e => { await api("POST", "/api/system/power", { variant: e.target.value }); await loadSystem(); } },
-      Object.entries(p.levels).map(([k, v]) => h("option", { value: k, selected: p.level === k, title: v.desc }, v.name))));
+  return accelChip();
 }
 
 // Задачи озвучки: остановка удаляет то, что озвучено в этом запуске (ранее готовое остаётся)
@@ -189,7 +183,7 @@ const runSteps = (steps, ids) => run("/run", { steps, ids });
 
 // ---------- поток: пять шагов, раскрыт один ----------
 
-const TOOLS = { voices: "Голоса", settings: "Настройки" };
+const TOOLS = { voices: "Голоса", settings: "Текст и проект" };
 const PREP_STAGES = ["prepare", "extract", "transcribe", "translate", "speakers", "train_voice", "samples", "restore_originals"];
 
 // Состояние пяти шагов по сводке проекта: done / active / running / pending и строка-итог
@@ -585,8 +579,7 @@ function hardwareCard(info) {
     dl.running ? h("div", { class: "row" }, h("span", { class: "spinner" }), h("span", {}, dl.message),
         dl.key && m.models[dl.key]?.progress != null && h("div", { class: "progress wide" }, h("div", { style: `width:${Math.round(m.models[dl.key].progress * 100)}%` })))
       : missing ? h("div", { class: "row" },
-          h("button", { class: "btn primary", onclick: () => { installTier(rec.tier); } }, `Скачать набор «${rec.name}» (${rec.missing_gb} ГБ)`),
-          h("button", { class: "btn subtle small", onclick: openSystem }, "Другие наборы…")) : "");
+          h("button", { class: "btn primary", onclick: () => { installTier(rec.tier); } }, `Скачать нейросети (${rec.missing_gb} ГБ)`)) : "");
   return h("div", { class: "step active hw" },
     h("div", { class: "num" }, "0"),
     h("div", { class: "step-main" }, h("h3", {}, "Нейросети"),
@@ -619,22 +612,9 @@ function settingsPanel(info) {
     h("input", { type: "checkbox", checked: s[name] == null ? dflt : !!s[name], onchange: e => save({ [name]: e.target.checked }) }), h("span", {}, label));
   const glossary = h("textarea", { rows: 4, placeholder: "Alyx = Аликс\nGordon Freeman = Гордон Фримен\nCombine = Альянс" }, s.glossary || "");
   glossary.addEventListener("change", () => save({ glossary: glossary.value }));
-  const sel = (name, options, parse = v => v) => h("select", { onchange: e => save({ [name]: parse(e.target.value) }) },
-    options.map(([v, l]) => h("option", { value: v, selected: String(s[name]) === String(v) }, l)));
-  // Настройка в строку: подпись слева, список справа
-  const field = (label, control, hint) => h("label", { class: "field" }, h("span", {}, label, hint ? h("small", { class: "muted" }, hint) : ""), control);
   return h("details", { class: "panel" },
-    h("summary", {}, "⚙ Настройки"),
+    h("summary", {}, "Текст и проект"),
     h("div", { class: "settings" },
-      h("h3", {}, "Голос и исходное исполнение"),
-      h("p", { class: "muted small" }, "Произношение рождается от русского донора, тембр персонажа переносит обученная модель; кто какой голос получает — на панели «Голоса». Сначала послушайте пробы, затем одобрите результат или укажите, что поправить."),
-      field("После установки в игру", sel("after_install", [["minimum", "Оставить минимум — удалить оригиналы, пробы и стенд (их можно вернуть)"],
-          ["keep", "Оставить всё"]]), "переводы, голоса, готовая озвучка и резервная копия остаются всегда"),
-      h("h3", {}, "Акустика оригинала"),
-      field("Эхо и окружение", sel("effects_mode", [["auto", "Автоматически — эхо и фон по хвосту каждой реплики"], ["engine", "Добавляет игра — озвучка чистая"],
-          ["dry", "Записи чистые, без эффектов"], ["baked", "Записаны в файле — переносить даже короткое эхо"]]),
-          "где в оригинале слышен хвост эха, русская реплика получает такой же"),
-      check("preserve_performance", "Сохранять из оригинала изолированные вздохи, смех и кашель между словами", true),
       h("h3", {}, "Словарь имён и терминов"),
       h("p", { class: "muted small" }, "По одному на строку: «Английское = Русское». Переводчик будет использовать именно эти варианты."),
       glossary,
@@ -656,44 +636,30 @@ function settingsPanel(info) {
 
 // ---------- голоса персонажей ----------
 
-// Уровень (обучать тембр / быстрый путь), донор русской речи, состояние тембра, прослушивание оригинала и донора
+// Персонажи: сколько речи, состояние тембра, прослушивание оригинала и русского образца. Всё подбирается само.
 let voicesCache = { gid: null, rows: null, donors: null };
 const TIMBRE_STATE = { trained: ["ok", "тембр обучен"], weak: ["warn", "модель не принята"], training: ["", "ждёт контроля"], none: ["", "не обучен"] };
 function voicesPanel(info, busy) {
   if (!(info.characters || []).length) return "";
   const box = h("details", { class: "panel" }, h("summary", {}, `Голоса — персонажей: ${info.characters.length}`),
-    h("p", { class: "muted small" }, "Главные персонажи получают проверенный тембр поверх постоянного русского образца. Если реплика попала в чужую группу, укажите нужного персонажа в пробах или в списке реплик."),
+    h("p", { class: "muted small" }, "Голос каждому персонажу программа подбирает сама. Если реплика попала не к тому персонажу, укажите нужного в пробах или в списке реплик."),
     h("button", { class: "btn small", onclick: () => { studio.view = "lines"; studio.filters = { status: "", char: "", q: "", offset: 0 }; renderStudio(); } }, "Открыть все реплики"),
     h("div", { class: "voices-list" }, h("span", { class: "muted small" }, "Загрузка…")));
   const reload = async () => { voicesCache.rows = null; await refreshStudio(); };
   const fill = (rows, donors) => {
     const list = box.querySelector(".voices-list");
-    const donorOpt = (row, d) => h("option", { value: d.id, selected: row.donor?.id === d.id },
-      `${d.id} · ${d.gender === "male" ? "муж." : "жен."} ${d.age || ""} ${Math.round(d.f0 || 0)} Гц`);
-    list.replaceChildren(h("table", { class: "chars voices" },
-      h("thead", {}, h("tr", {}, h("th", {}, "Персонаж"), h("th", { class: "num" }, "Реплик"), h("th", {}, "Голос"), h("th", {}, "Уровень"), h("th", {}, "Донор"), h("th", {}, "Тембр"), h("th", {}, "Послушать"))),
+      list.replaceChildren(h("table", { class: "chars voices" },
+      h("thead", {}, h("tr", {}, h("th", {}, "Персонаж"), h("th", { class: "num" }, "Реплик"), h("th", {}, "Голос"), h("th", {}, "Тембр"), h("th", {}, "Послушать"))),
       h("tbody", {}, rows.map(r => {
         const [cls, label] = TIMBRE_STATE[r.timbre?.state] || ["", r.timbre?.state];
         return h("tr", {},
           h("td", {}, h("b", {}, r.name)),
           h("td", { class: "num" }, `${r.lines} · ${Math.round(r.seconds / 60)} мин`),
           h("td", {}, r.voice_type || "—"),
-          h("td", {}, h("select", { disabled: busy, onchange: async e => { await api("POST", projUrl("/voices/tier"), { char: r.id, tier: e.target.value }).catch(x => alert(x.message)); reload(); } },
-            h("option", { value: "auto", selected: !r.override }, r.tier === "main" ? "главный (авто)" : "эпизодический (авто)"),
-            h("option", { value: "train", selected: r.override === "train" }, "обучать тембр"),
-            h("option", { value: "episodic", selected: r.override === "episodic" }, "быстрый путь"))),
-          h("td", {}, r.tier === "main" || r.donor
-            ? h("select", { disabled: busy, onchange: async e => { await api("POST", projUrl("/voices/donor"), { char: r.id, donor: e.target.value }).catch(x => alert(x.message)); reload(); } },
-                !r.donor && h("option", { value: "", selected: true }, "— подберётся сам —"), donors.map(d => donorOpt(r, d)))
-            : h("span", { class: "muted small" }, "клон с записи")),
           h("td", {}, h("span", { class: `pill ${cls}`, title: r.timbre?.reason || "" }, label),
-            r.tier === "main" && r.timbre?.state !== "trained" && r.timbre?.reason !== "перенос тембра не установлен"
-              ? h("button", { class: "btn subtle small", disabled: busy, title: r.timbre?.reason || "", onclick: async () => {
-                  await api("POST", projUrl("/train-voice"), { char: r.id }).catch(x => alert(x.message)); pollStudio(); } }, "Обучить")
-              : "",
             r.timbre?.reason && r.timbre.state !== "trained" ? h("div", { class: "muted small" }, r.timbre.reason) : ""),
           h("td", {}, h("div", { class: "row" }, r.samples.slice(0, 2).map((id, i) => playBtn("orig", id, `Оригинал ${i + 1}`)),
-            r.donor && h("button", { class: "btn play gen", onclick: e => playUrl(e.currentTarget, `/api/donors/audio?id=${encodeURIComponent(r.donor.id)}&style=calm&t=${Date.now()}`) }, "▶ Донор"))));
+            r.donor && h("button", { class: "btn play gen", onclick: e => playUrl(e.currentTarget, `/api/donors/audio?id=${encodeURIComponent(r.donor.id)}&style=calm&t=${Date.now()}`) }, "▶ Русский образец"))));
       }))));
   };
   if (voicesCache.gid === studio.gid && voicesCache.rows && voicesCache.donors) fill(voicesCache.rows, voicesCache.donors);

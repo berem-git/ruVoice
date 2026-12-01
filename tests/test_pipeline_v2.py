@@ -61,7 +61,7 @@ class SettingsTests(ProjectCase):
     def test_v2_settings_migrate_to_current_version(self):
         self.p.set("settings", {"_v": 2, "ft_level": "deep", "voice_transfer": True, "quality": "fast", "stable_voice": False})
         s = self.jobs.settings(self.gid)
-        self.assertEqual(s["quality"], "fast")
+        self.assertEqual(s["quality"], "thorough")  # технические настройки старых версий — к максимуму
         self.assertEqual(s["timbre_level"], "deep")  # умолчания — максимум качества
         self.assertEqual(s["timbre_min_seconds"], 120)
         self.assertEqual(s["episodic_mode"], "donor")
@@ -73,7 +73,15 @@ class SettingsTests(ProjectCase):
     def test_saved_english_clone_migrates_to_russian_reference(self):
         self.p.set("settings", {"_v": 3, "episodic_mode": "clone", "quality": "fast"})
         self.assertEqual(self.jobs.settings(self.gid)["episodic_mode"], "donor")
-        self.assertEqual(self.jobs.settings(self.gid)["quality"], "fast")
+        self.assertEqual(self.jobs.settings(self.gid)["quality"], "thorough")
+
+    def test_old_projects_lose_technical_choices_but_keep_user_text_settings(self):
+        self.p.set("settings", {"_v": 4, "quality": "fast", "timbre_level": "fast", "effects_mode": "dry",
+                                "speech_source": "silero", "glossary": "Claire = Клэр", "text_source": "llm"})
+        s = self.jobs.settings(self.gid)
+        for key in ("quality", "timbre_level", "effects_mode", "speech_source"):
+            self.assertEqual(s[key], dub.DEFAULT_SETTINGS[key], key)
+        self.assertEqual((s["glossary"], s["text_source"]), ("Claire = Клэр", "llm"))
 
     def test_unknown_keys_are_not_saved(self):
         s = self.jobs.save_settings(self.gid, {"timbre_level": "deep", "ft_level": "light"})
