@@ -17,6 +17,7 @@ let filter = "all";
 let query = "";
 let openId = null;
 let lastVersion = -1;
+const rechecks = new Map();
 
 // ---------- утилиты ----------
 
@@ -86,6 +87,7 @@ const badge = s => h("span", { class: `badge ${s}` }, STATUS[s].label);
 function matches(g, f) {
   if (g.hidden) return false;
   switch (f) {
+    case "projects": return !!dubs[g.id];
     case "need": return !["ru_audio", "ru_audio_store", "pending"].includes(g.status);
     case "ru_text": return g.status === "ru_text";
     case "ru_audio": return g.status === "ru_audio" || g.status === "ru_audio_store";
@@ -105,21 +107,27 @@ function render() {
     .sort((a, b) => a.name.localeCompare(b.name, "ru"));
 
   const grid = document.getElementById("grid");
+  document.getElementById("library-count").textContent = list.length;
+  document.getElementById("no-results").classList.toggle("hidden", !!list.length || !games.some(g => !g.hidden));
   grid.replaceChildren(...list.map(g => {
     const c = cover(g);
     c.append(h("span", { class: "src" }, SOURCES[g.source] || g.source));
     const meta = [g.engine || (g.analyzed ? "Движок не определён" : "…"), g.size ? fmtSize(g.size) : null]
       .filter(Boolean).join(" · ");
-    return h("div", { class: "card", onclick: () => openDrawer(g.id) },
+    return h("div", { class: "card", tabindex: 0, role: "group", onclick: () => openDrawer(g.id),
+      onkeydown: e => { if (e.target === e.currentTarget && e.key === "Enter") openDrawer(g.id); } },
       c,
       h("div", { class: "card-body" },
         h("div", { class: "card-title", title: g.name }, g.name),
         h("div", { class: "card-meta" }, g.missing ? "⚠ Папка не найдена" : meta),
-        badge(g.status),
+        h("div", { class: "card-actions" }, badge(g.status),
+          !g.missing && (dubs[g.id] || g.dub_support) && h("button", { class: "launch", onclick: e => {
+            e.stopPropagation(); openStudio(g.id);
+          } }, dubs[g.id] ? "Открыть →" : "В студию →")) ,
         dubLine(dubs[g.id]) ||
         (g.analyzed && !["ru_audio", "ru_audio_store"].includes(g.status) &&
           h("div", { class: `support ${g.dub_support ? "yes" : "no"}` },
-            g.dub_capability?.status === "partial" ? "🎙 доступна часть звука" : g.dub_support ? "🎙 можно озвучить найденный звук" : "🎙 нужен адаптер ресурсов"))));
+            g.dub_capability?.status === "partial" ? "Доступна часть реплик" : g.dub_support ? "Доступна озвучка" : "Формат пока не поддерживается"))));
   }));
   document.getElementById("empty").classList.toggle("hidden", games.some(g => !g.hidden));
   if (openId) renderDrawer();
@@ -156,8 +164,9 @@ function dubLine(d) {
     return h("div", { class: "dub-own installed" }, `✓ Озвучка RuVoice установлена${n ? ` · ${n} реплик` : ""}`);
   }
   if (d.dubbed) {
-    return h("div", { class: "dub-own" }, `🎙 Озвучка RuVoice: готово ${d.dubbed}${d.to_dub ? ` из ${d.dubbed + d.to_dub}` : ""} — не установлена`);
+    return h("div", { class: "dub-own" }, `Озвучено ${d.dubbed}${d.to_dub ? ` из ${d.dubbed + d.to_dub}` : ""} — не установлена`);
   }
+  if (d.to_dub) return h("div", { class: "support yes" }, "Ждут озвучки · " + d.to_dub);
   return null;
 }
 
@@ -221,6 +230,7 @@ function renderDrawer() {
   const drawer = document.getElementById("drawer");
   if (!g) { closeDrawer(); return; }
   const st = STATUS[g.status];
+  const check = rechecks.get(g.id);
   const calloutClass = { ru_audio: "good", ru_audio_store: "good", ru_text: "warn", ru_unknown: "warn", no_ru: "bad" }[g.status] || "";
   const canDub = g.analyzed && !["ru_audio", "ru_audio_store"].includes(g.status);
 
@@ -257,11 +267,15 @@ function renderDrawer() {
         g.analyzed && h("button", { class: "btn primary", onclick: () => openStudio(g.id) },
           canDub ? "🎙 Создать русскую озвучку" : "🎙 Студия озвучки"),
         h("button", { class: "btn", onclick: () => api("POST", `/api/games/${encodeURIComponent(g.id)}/open`).catch(alert) }, "📂 Открыть папку"),
-        h("button", { class: "btn", onclick: () => reanalyze(g) }, "⟳ Переанализировать"),
+        h("button", { class: "btn", disabled: check?.busy, onclick: () => reanalyze(g),
+          title: "Проверить папку игры, движок, звуковые форматы и языки" },
+          check?.busy ? "Проверяем…" : "⟳ Переанализировать"),
         g.ru_installed > 0 && h("button", { class: "btn danger", title: "Вернуть игре оригинальную озвучку. Проект, переводы и обученные голоса остаются в RuVoice", onclick: () => uninstallDub(g) },
           `🗑 Удалить русскую озвучку из игры (${g.ru_installed} реплик)`),
         h("button", { class: "btn subtle", title: "Игра пропадёт из этого списка. Файлы игры и установленная озвучка не трогаются", onclick: () => removeGame(g) },
           "✕ Убрать игру из RuVoice")),
+      check && h("div", { class: "callout " + check.kind, role: "status" },
+        check.busy && h("span", {class:"spinner"}), check.message),
       h("div", { class: "section-title" }, "Языки озвучки и текста"),
       langTable(g),
       g.exes.length > 0 && h("div", {},
@@ -301,8 +315,21 @@ async function uninstallDub(g) {
 }
 
 async function reanalyze(g) {
-  await api("POST", `/api/games/${encodeURIComponent(g.id)}/analyze`);
-  pollStatus();
+  if (rechecks.get(g.id)?.busy) return;
+  rechecks.set(g.id, {busy:true, kind:"", message:" Проверяем файлы игры, движок и языки…"});
+  renderDrawer();
+  try {
+    const result = await api("POST", `/api/games/${encodeURIComponent(g.id)}/analyze`);
+    await loadGames();
+    const time = new Date().toLocaleTimeString("ru-RU");
+    const note = result.truncated ? "Достигнут лимит проверки." :
+      result.changed ? "Данные игры обновлены." : "Изменений не найдено.";
+    rechecks.set(g.id, {kind:result.truncated ? "warn" : "good",
+      message:`${time} · Проверено файлов: ${result.files.toLocaleString("ru-RU")}. ${note}`});
+  } catch (e) {
+    rechecks.set(g.id, {kind:"bad", message:e.message});
+  }
+  if (openId === g.id) renderDrawer();
 }
 
 async function removeGame(g) {

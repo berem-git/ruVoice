@@ -104,8 +104,14 @@ def create_app(lib: Library, jobs: Jobs, dub=None) -> FastAPI:
     @app.post("/api/games/{gid}/analyze")
     def analyze(gid: str):
         _game(gid)
-        jobs.analyze(gid)
-        return {"ok": True}
+        try:
+            return jobs.recheck(gid).result()
+        except FileNotFoundError:
+            raise HTTPException(404, "Папка игры не найдена. Проверьте путь к игре.")
+        except PermissionError:
+            raise HTTPException(403, "Нет доступа к папке игры или файлу библиотеки.")
+        except Exception as exc:
+            raise HTTPException(500, f"Не удалось проверить игру. {exc}")
 
     @app.post("/api/games/{gid}/open")
     def open_folder(gid: str):

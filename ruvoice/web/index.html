@@ -3,31 +3,33 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>RuVoice 1.1.5</title>
+  <title>RuVoice 1.2.0</title>
   <link rel="icon" href="icon.png">
-  <link rel="stylesheet" href="style.css?v=51">
-  <link rel="stylesheet" href="studio.css?v=51">
+  <link rel="stylesheet" href="style.css?v=120">
+  <link rel="stylesheet" href="studio.css?v=120">
 </head>
 <body>
   <header class="topbar">
-    <div class="logo" title="Версия 1.1.5">Ru<span>Voice</span> <small>1.1.5</small></div>
+    <div class="logo" title="Версия 1.2.0"><i class="soundmark" aria-hidden="true"></i>Ru<span>Voice</span> <small>1.2.0</small></div>
     <input id="search" class="search" type="search" placeholder="Поиск игры…">
     <div class="actions">
       <button id="btn-add" class="btn primary">＋ Добавить игру</button>
-      <button id="btn-scan" class="btn" title="Найти новые игры в лаунчерах и папках">⟳ Сканировать</button>
-      <button id="btn-import" class="btn" title="Загрузить файл .ruvoice с готовой озвучкой">📥 Импорт озвучки</button>
+      <button id="btn-scan" class="btn" title="Найти новые игры в лаунчерах и папках">Найти игры</button>
+      <button class="btn" onclick="openSystem()">Система</button>
       <button id="btn-menu" class="btn icon" title="Ещё">⋯</button>
       <div id="menu" class="menu hidden">
         <button data-act="rescan">Переанализировать все игры</button>
         <button data-act="unhide">Вернуть скрытые игры</button>
         <button data-act="dirs">Папки с играми…</button>
-        <button data-act="system">Система…</button>
+        <button id="btn-import">Импорт озвучки…</button>
       </div>
     </div>
   </header>
 
+  <div class="library-heading"><h1>Библиотека</h1><span id="library-count"></span></div>
   <nav class="filters" id="filters">
     <button class="chip active" data-filter="all">Все <b></b></button>
+    <button class="chip" data-filter="projects">Мои проекты <b></b></button>
     <button class="chip" data-filter="need">Без русской озвучки <b></b></button>
     <button class="chip" data-filter="ru_text">Только субтитры <b></b></button>
     <button class="chip" data-filter="ru_audio">С русской озвучкой <b></b></button>
@@ -39,9 +41,10 @@
   <main>
     <div id="banner" class="banner hidden"></div>
     <div id="grid" class="grid"></div>
+    <div id="no-results" class="empty hidden">Здесь пока нет игр. Измените фильтр или запрос.</div>
     <div id="empty" class="empty hidden">
       <h2>Игр пока нет</h2>
-      <p>Нажмите «Сканировать», чтобы найти игры в Steam, Epic, GOG и Ubisoft,<br>
+      <p>Нажмите «Найти игры», чтобы найти игры в Steam, Epic, GOG и Ubisoft,<br>
         или добавьте игру вручную — подойдёт любая папка, даже самодельная или неофициальная игра.</p>
       <button class="btn primary" onclick="openAdd()">＋ Добавить игру</button>
     </div>
@@ -105,8 +108,8 @@
     <div class="modal-box wide"><div id="lang-body"></div></div>
   </div>
 
-  <script src="app.js?v=51"></script>
-  <script src="system.js?v=51"></script>
-  <script src="studio.js?v=51"></script>
+  <script src="app.js?v=120"></script>
+  <script src="system.js?v=120"></script>
+  <script src="studio.js?v=120"></script>
 </body>
 </html>

@@ -191,31 +191,38 @@ def cer(target: str, heard: str) -> float:
     return d[len(b)] / len(a)
 
 
-def speaker_embed(paths: list[str]) -> np.ndarray:
+AudioInput = str | tuple[np.ndarray, int]
+
+
+def _samples(source: AudioInput):
+    return source if isinstance(source, tuple) else audio.read(source)
+
+
+def speaker_embed(paths: list[AudioInput]) -> np.ndarray:
     """Эмбеддинг диктора по нескольким файлам (усреднённый, нормированный)."""
     import torch
     from .thirdparty.voice_encoder import VoiceEncoder
     wavs = []
     for p in paths:
-        w, sr = audio.read(p)
+        w, sr = _samples(p)
         wavs.append(audio.resample(w, sr, 16000))
     with _lock, torch.no_grad():
         embs = _load_ve().embeds_from_wavs(wavs, sample_rate=16000, as_spk=False)
     return VoiceEncoder.utt_to_spk_embed(embs)
 
 
-def voice_similarity(path: str, profile: np.ndarray) -> float:
+def voice_similarity(path: AudioInput, profile: np.ndarray) -> float:
     e = speaker_embed([path])
     return float(np.dot(e, profile))
 
 
-def _clip16k(path: str, max_sec: float = 20.0):
-    w, sr = audio.read(path)
+def _clip16k(path: AudioInput, max_sec: float = 20.0):
+    w, sr = _samples(path)
     w = audio.resample(w, sr, 16000)[: int(max_sec * 16000)]
     return {"raw": w.astype(np.float32), "sampling_rate": 16000}
 
 
-def emotion(path: str) -> tuple[str, float]:
+def emotion(path: AudioInput) -> tuple[str, float]:
     """Эмоция речи (единые имена: neutral, happy, angry, sad, calm, fearful, surprised, disgust) и уверенность."""
     with _lock:
         out = _load_emotion()(_clip16k(path), top_k=8)
@@ -308,7 +315,7 @@ def event_edges(path: str) -> dict:
             "events": lead_ev + trail_ev, "v": EDGES_VERSION}
 
 
-def events(path: str, threshold: float = 0.25) -> list[tuple[str, float]]:
+def events(path: AudioInput, threshold: float = 0.25) -> list[tuple[str, float]]:
     with _lock:
         out = _load_events()(_clip16k(path), top_k=12)
     found = [(EVENT_LABELS[o["label"]], float(o["score"])) for o in out
@@ -334,7 +341,7 @@ def voice_type(f0: float) -> str:
 DRIFT_MARGIN = 0.12      # голос реплики дальше от «русского голоса» персонажа, чем обычно, на столько — дрейф
 
 
-def judge_line(gen_path: str, ru_text: str, orig_path: str, profile: np.ndarray | None,
+def judge_line(gen_path: AudioInput, ru_text: str, orig_path: AudioInput, profile: np.ndarray | None,
                heard: str | None = None, orig_events: list | None = None, orig_emotion=None,
                full: bool = True, profile_f0: float | None = None, consistency: float | None = None,
                cons_floor: float | None = None, pron: dict | None = None, gen_stats: tuple | None = None,
@@ -375,7 +382,7 @@ def judge_line(gen_path: str, ru_text: str, orig_path: str, profile: np.ndarray 
         if gen_stats and gen_stats[0]:
             f0 = gen_stats[0]
         else:
-            g, gsr = audio.read(gen_path)
+            g, gsr = _samples(gen_path)
             f0 = audio.f0_median(g, gsr)
         if f0:
             semis = 12 * float(np.log2(f0 / profile_f0))
@@ -412,8 +419,8 @@ def judge_line(gen_path: str, ru_text: str, orig_path: str, profile: np.ndarray 
             reasons.append("голос похож лишь отчасти")
             score -= 12
 
-    gen, gsr = audio.read(gen_path)
-    orig, osr = audio.read(orig_path)
+    gen, gsr = _samples(gen_path)
+    orig, osr = _samples(orig_path)
     g_len = len(audio.trim_silence(gen, gsr)) / gsr
     o_len = max(len(audio.trim_silence(orig, osr)) / osr, 0.3)
     ratio = g_len / o_len
@@ -500,3 +507,29 @@ def _problems(r: dict) -> list[dict]:
     if any("пустая" in x for x in r.get("reasons", [])):
         out.append({"code": "empty", "action": ACTIONS["empty"]})
     return out
+
+
+def delivery_cost(original, candidate, duration_ratio: float) -> float:
+    """Мягкий штраф за ритм, мелодику и диапазон. Без переноса английских слогов на русский."""
+    cost = min(12., 14 * abs(float(np.log(max(0.05, duration_ratio)))))
+    if not original or not candidate or not original[0] or not candidate[0]:
+        return cost
+    cost += min(7., 2.5 * abs(original[1] - candidate[1]))
+    if len(original) > 2 and len(candidate) > 2 and original[2] and candidate[2]:
+        delta = np.abs(np.subtract(original[2], candidate[2]))
+        cost += min(10., float(delta.mean() * 2 + delta[-1]))
+    return round(cost, 3)
+
+
+def rank_take(report, similarity, floor, pronunciation, cost):
+    """Отсев брака, затем сравнение исполнения внутри одного голоса."""
+    score = (report or {}).get("score", 0) - cost
+    if similarity is not None:
+        score += 18 * similarity
+        if floor is not None and similarity < floor:
+            score -= 1000
+    if pronunciation:
+        score -= 60 * pronunciation["cer"]
+    if {"accent", "pitch", "words"}.intersection((report or {}).get("codes", [])):
+        score -= 1000
+    return float(score)

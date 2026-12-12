@@ -22,12 +22,18 @@ from pathlib import Path
 
 import numpy as np
 
-from . import adapters, audio
+from . import adapters, audio, donors
 from .engines import rvc_available
 from .director import same_words as director_same
 from .judge import DRIFT_MARGIN
 from .paths import DATA_DIR
 from .project import Project
+
+def spoken_line(line):
+    """Вариант для записи не меняет субтитры и перевод в проекте."""
+    text = (line.get("info") or {}).get("adaptation")
+    return {**line, "ru": text} if text else line
+
 
 DEFAULT_SETTINGS = {
     "speech_source": "auto",     # источник русской речи (ступень 1): auto | ru | custom | silero | omnivoice
@@ -53,7 +59,7 @@ DEFAULT_SETTINGS = {
 SETTINGS_VERSION = 5
 # Что пользователь выбирает в студии; остальное — технические настройки, всегда на максимуме качества
 USER_SETTINGS = {"glossary", "text_source", "translate_missing", "auto_install"}
-REFERENCE_POLICY = 3
+REFERENCE_POLICY = 4
 DEFAULT_SOURCE = "ru"            # умолчания «auto» — уточняются по стенду движков (спецификация, раздел 8)
 DEFAULT_CLONE = "ru"
 CANDIDATES = {"fast": 1, "normal": 3, "thorough": 5}
@@ -82,6 +88,7 @@ MAX_RESUMES = 3                    # столько раз подряд прод
 
 class DubJobs:
     def __init__(self, lib):
+        self._style_cache = {}
         self.lib = lib
         self.q: queue.Queue = queue.Queue()
         self.state: dict[str, dict] = {}   # game_id → {task, message, done, total, error, queued}
@@ -372,6 +379,8 @@ class DubJobs:
                 self.clear_job()  # задача закончилась сама, с ошибкой или остановлена — продолжать нечего
                 if self.q.empty():
                     self._release_translator()
+                    for name in ("_orig_cache", "_style_cache", "_orig_stats_cache", "_donor_centres"):
+                        getattr(self, name, {}).clear()
 
     def _tidy_project(self, gid: str):
         from . import cleanup
@@ -623,9 +632,12 @@ class DubJobs:
         baseline = self.profile_f0(p, line["char"])
         if not baseline:
             return 0
-        original, _ = self._orig_stats(p, line)
+        original, spread = self._orig_stats(p, line)
         # Сохраняем умеренный подъём голоса в оригинале, а не октавные скачки от шума и криков.
-        return float(np.clip(original, baseline * 2 ** (-2 / 12), baseline * 2 ** (2 / 12))) if original else baseline
+        if not original or not 0.58 < original / baseline < 1.72:
+            return baseline
+        limit = 4 if 0.5 <= spread <= 5 else 2
+        return float(np.clip(original, baseline * 2 ** (-limit / 12), baseline * 2 ** (limit / 12)))
 
     def _silero_speaker_for(self, p: Project, char: str) -> str:
         """Диктор Silero под персонажа: по полу (высота голоса) и отпечатку."""
@@ -1070,15 +1082,16 @@ class DubJobs:
                 return
             if i % 100 == 0:
                 report(f"Режиссёр: что слышно в оригинале {i}/{len(todo)}", i, len(todo))
-            if l["id"] not in self._style_cache:
+            if (p.id, l["id"]) not in self._style_cache:
                 self._style_params(p, l, "ru")
-            styles[l["id"]] = self._style_cache.get(l["id"])
+            styles[l["id"]] = self._style_cache.get((p.id, l["id"]))
         judge.unload()
         names = {c["id"]: c["name"] for c in p.characters()}
         order = sorted(p.lines(), key=lambda x: x["id"])
         pos = {x["id"]: k for k, x in enumerate(order)}
         tr = self._translator_for(gid)
         done = 0
+        edge_table = p.get("edges") or {}
         todo.sort(key=lambda l: l["id"])
         for i in range(0, len(todo), 12):
             if self._checkpoint():
@@ -1089,16 +1102,20 @@ class DubJobs:
             for l in chunk:
                 k = pos.get(l["id"], 0)
                 prev = [f"{names.get(x['char'], x['char'])}: {x['ru'] or ''}" for x in order[max(0, k - 2):k] if x["ru"]]
-                edges = (p.get("edges") or {}).get(l["id"]) or {}
+                edges = edge_table.get(l["id"]) or {}
                 items.append({"id": l["id"], "speaker": names.get(l["char"], l["char"]), "en": l["en"], "ru": l["ru"],
                               "heard": director.describe_orig(styles.get(l["id"]), edges.get("events")),
                               "prev": prev})
+                seconds = l.get("duration") or 0
+                if seconds > 0 and len(re.findall("[аеёиоуыэюя]", l["ru"], re.I)) > 5 * seconds:
+                    items[-1]["seconds"] = round(seconds, 2)
             got = director.direct(tr, items, p.get("game_name", ""), p.get("cards") or {})
             for l in chunk:
                 d = got.get(l["id"])
                 if d:
                     info = dict(l["info"] or {})
                     info["delivery"] = d
+                    info["style"] = styles.get(l["id"])
                     l["info"] = info
                     p.update_line(l["id"], info=info)
                     done += 1
@@ -1212,13 +1229,16 @@ class DubJobs:
                 tts.unload()
                 judge.unload()
                 pron.unload()
-                self._do_direct(gid, lines)
+                self._do_direct(gid, [spoken_line(l) for l in lines])
                 lines = p.lines(ids=[l["id"] for l in lines])
                 if self._checkpoint():
                     return
+        lines = [spoken_line(l) for l in lines]
         profiles = {}
         if use_judge:
             for c in chars:
+                if plans.get(c, {}).get("donor") and not plans[c]["timbre"]:
+                    continue  # Этот голос проверяется относительно диктора через ECAPA.
                 prof = self.character_profile(p, c)
                 if prof:
                     profiles[c] = judge.speaker_embed([prof["audio"]])
@@ -1245,7 +1265,7 @@ class DubJobs:
                 eta = f", осталось ~{int(left // 60)} мин" if left >= 60 else f", осталось ~{int(left)} с"
             report(f"{'Доработка' if fix else 'Озвучка'} (вариантов: {base_cand}{'+' if fix else ''}): {i}/{len(lines)}{eta}", i, len(lines))
             candidates: list[list[tuple[np.ndarray, int]]] = [[] for _ in chunk]
-            plans_fix, texts = [], []
+            plans_fix, texts, acting_refs = [], [], []
             t_line = time.time()
             try:
                 for j, l in enumerate(chunk):
@@ -1253,7 +1273,7 @@ class DubJobs:
                     src = plan["source"]
                     li = l["info"] or {}
                     fixplan = li.get("fix") if fix else None
-                    deliv = (fixplan or {}).get("delivery") or li.get("delivery") or {}
+                    deliv = {**(li.get("delivery") or {}), **((fixplan or {}).get("delivery") or {})}
                     text = deliv.get("text") or l["ru"]
                     if not director_same(text, l["ru"]):
                         text = l["ru"]
@@ -1262,6 +1282,8 @@ class DubJobs:
                     maxlen = max((l["duration"] or 2) * 2.0, 3.0) + len(l["ru"]) * 0.03
                     ref = refs[l["char"]]
                     params = {"speaker": ref.get("speaker"), **self._style_params(p, l, src)}
+                    ref = donors.acting_reference(ref, params, deliv)
+                    acting_refs.append(ref)
                     if src == "ru":
                         params["temperature"] = 0.75 + 0.05 * min(3, int(deliv.get("intensity") or 0))
                         params["subtalker_dosample"] = False
@@ -1283,7 +1305,9 @@ class DubJobs:
                                                         (relaxed, {**params, "relax_stress": True}, normal)):
                             for start in range(0, count, candidate_batch):
                                 size = min(candidate_batch, count - start)
-                                candidates[j] += tts.synthesize(src, [text] * size, [ref] * size, [maxlen] * size, options,
+                                # При примеси слов из образца часть повторов получает только отпечаток диктора.
+                                prompt = {**ref, "text": None} if offset and ref.get("donor") else ref
+                                candidates[j] += tts.synthesize(src, [text] * size, [prompt] * size, [maxlen] * size, options,
                                                                 seed=seed + offset + start)
                     else:
                         for k in range(n_cand):
@@ -1294,10 +1318,10 @@ class DubJobs:
                     p.update_line(l["id"], status=l["status"] if l["gen"] else "error", error=str(e)[:300])
                 traceback.print_exc()
                 continue
-            for l, cands, fixplan, text in zip(chunk, candidates, plans_fix, texts):
+            for l, cands, fixplan, text, ref in zip(chunk, candidates, plans_fix, texts, acting_refs):
                 plan = plans[l["char"]]
-                ref = refs[l["char"]]
                 voice_key = voice_keys[l["char"]]
+                l["_reuse_asr"] = inline_asr
                 orig, orig_sr = audio.read(p.dir / l["orig"])
                 raw = []  # (wav, sr) до подгонки — по ним меряем голос и акцент (без вклеенного оригинала)
                 scored = []  # (fitted, finfo)
@@ -1313,31 +1337,27 @@ class DubJobs:
                     fitted, finfo = self._fit_line(p, l, wav, sr, orig, orig_sr, speedup)
                     raw.append((wav, sr))
                     scored.append((fitted, finfo))
+                cands.clear()
                 if not scored:
                     p.update_line(l["id"], status=l["status"] if l["gen"] else "error",
                                   error=f"Перенос тембра не удался: {timbre_error or 'нет вариантов'}")
                     continue
                 previous_info = l["info"] or {}
                 best, best_info, best_judge, best_k = None, None, None, 0
-                tmps = []
-                for ci, (fitted, finfo) in enumerate(scored):
-                    tmp = p.gen_dir / f"_cand_{_safe(l['id'])}_{ci}.wav"
-                    audio.write(tmp, fitted, orig_sr)
-                    tmps.append(tmp)
                 judging = use_judge and (len(scored) > 1 or inline_asr)
-                heard_all = asr.transcribe(raw, language="russian") if judging and inline_asr else [None] * len(tmps)
+                heard_all = asr.transcribe(raw, language="russian") if judging and inline_asr else [None] * len(scored)
                 prons = pron.check(raw, [l["ru"]] * len(raw), mixed=False) if judging and use_pron else [None] * len(raw)
                 centroid, floor = self._ru_voice(p, l["char"], plan["timbre"], reference=ref) if use_ecapa else (None, None)
                 embs = judge.ecapa_embed(raw) if use_ecapa and centroid is not None else None
                 cons = [float(e @ centroid) for e in embs] if embs is not None else [None] * len(raw)
                 orig_emo, orig_ev = self._orig_judge(p, l) if judging else (None, None)
-                ostats = self._orig_stats(p, l) if judging else None
-                gen_stats = [audio.f0_stats(*w) for w in raw] if judging else [None] * len(raw)
+                ostats = self._orig_profile(p, l, orig, orig_sr) if judging else None
+                gen_stats = [audio.pitch_profile(*w) for w in raw] if judging else [None] * len(raw)
                 target_pitch = self._target_pitch(p, l) if plan["timbre"] else self.profile_f0(p, l["char"])
-                for k, ((fitted, finfo), tmp, heard) in enumerate(zip(scored, tmps, heard_all)):
+                for k, ((fitted, finfo), heard) in enumerate(zip(scored, heard_all)):
                     jr = None
                     if judging:
-                        jr = judge.judge_line(str(tmp), l["ru"], str(p.dir / l["orig"]), profiles.get(l["char"]),
+                        jr = judge.judge_line((fitted, orig_sr), l["ru"], (orig, orig_sr), profiles.get(l["char"]),
                                               heard=heard, orig_emotion=orig_emo, orig_events=orig_ev,
                                               full=self._judge_ready_quiet(), profile_f0=target_pitch,
                                               consistency=cons[k], cons_floor=floor, pron=prons[k],
@@ -1349,16 +1369,12 @@ class DubJobs:
                         if "drift" not in jr.get("codes", []):
                             jr.setdefault("codes", []).append("drift")
                         jr["problems"] = judge._problems(jr)
-                    # оценка контролёра + сходство с «русским голосом» персонажа + чистота произношения
-                    score = ((jr["score"] if jr else 0) + (30 * cons[k] if cons[k] is not None else 0)
-                             - (60 * prons[k]["cer"] if prons[k] else 0))
-                    if cons[k] is not None and floor is not None and cons[k] < floor:
-                        score -= 1000  # хороший текст не перевешивает чужой голос
-                    if jr and {"accent", "pitch", "words"}.intersection(jr.get("codes", [])):
-                        score -= 1000
+                    ratio = len(raw[k][0]) / raw[k][1] / max(len(orig) / orig_sr, 0.3)
+                    cost = judge.delivery_cost(ostats, gen_stats[k], ratio) if judging else 0
+                    finfo["delivery_cost"] = cost
+                    score = judge.rank_take(jr, cons[k], floor, prons[k], cost)
                     if best is None or score > best_score:
                         best, best_info, best_judge, best_k, best_score = fitted, finfo, jr or {"score": 0}, k, score
-                    tmp.unlink(missing_ok=True)
                 previous_rank = previous_info.get("candidate_rank")
                 if (fix and previous_info.get("voice_key") == voice_key and previous_rank is not None
                         and best_score <= previous_rank and l["gen"] and (p.dir / l["gen"]).is_file()):
@@ -1389,9 +1405,9 @@ class DubJobs:
                             "plan": {"tier": plan["tier"], "source": plan["source"], "donor": (plan["donor"] or {}).get("id"),
                                      "style": ref.get("style"), "timbre": plan["timbre"]},
                             "consistency": None if cons[best_k] is None else round(cons[best_k], 3), "consistency_floor": floor,
-                            "speech": old_info.get("speech"), "style": self._style_cache.get(l["id"]),
+                            "speech": old_info.get("speech"), "style": self._style_cache.get((p.id, l["id"])),
                             "delivery": old_info.get("delivery"), "performance": old_info.get("performance"), "sub": old_info.get("sub"),
-                            "speaker_manual": old_info.get("speaker_manual"),
+                            "speaker_manual": old_info.get("speaker_manual"), "adaptation": old_info.get("adaptation"),
                             "spoken": text if text != l["ru"] else None}
                 if fixplan:
                     new_info["fix"] = fixplan
@@ -1399,6 +1415,8 @@ class DubJobs:
                         {"round": fixplan.get("round"), "problems": fixplan.get("problems"), "score_before": (old_info.get("judge") or {}).get("score")}]
                 if (use_judge or use_ecapa) and best_judge.get("verdict"):
                     new_info["judge"] = best_judge
+                    if any(x.get("code") == "emotion" for x in best_judge.get("problems", [])):
+                        best_info["requires_review"] = True
                 p.update_line(l["id"], gen=str(out.relative_to(p.dir)), gen_duration=round(len(best) / orig_sr, 3),
                               status="generated", info=new_info, error=None)
                 st.setdefault("produced", []).append(l["id"])
@@ -1420,16 +1438,20 @@ class DubJobs:
             self._finish(gid, "Озвучка готова — устанавливаем в игру")
 
     def _orig_stats(self, p: Project, line: dict) -> tuple[float, float]:
+        return self._orig_profile(p, line)[:2]
+
+    def _orig_profile(self, p, line, w=None, sr=None):
         caches = getattr(self, "_orig_stats_cache", None)
         if caches is None:
             caches = self._orig_stats_cache = {}
         if p.id not in caches:
             caches[p.id] = p.get("orig_stats") or {}
         cache = caches[p.id]
-        if line["id"] not in cache:
-            w, sr = audio.read(p.dir / line["orig"])
-            cache[line["id"]] = list(audio.f0_stats(w, sr))
-            if len(cache) % 25 == 0:
+        if len(cache.get(line["id"], [])) < 3:
+            if w is None:
+                w, sr = audio.read(p.dir / line["orig"])
+            cache[line["id"]] = list(audio.pitch_profile(w, sr))
+            if len(cache) % 250 == 0:
                 p.set("orig_stats", cache)
         return tuple(cache[line["id"]])
 
@@ -1448,7 +1470,8 @@ class DubJobs:
         tts.unload()
         report("Контролёр: загрузка моделей…")
         profiles = {}
-        for c in {l["char"] for l in lines}:
+        for c in {l["char"] for l in lines if not ((l["info"] or {}).get("plan") or {}).get("donor")
+                  or (l["info"] or {}).get("timbre")}:
             r = self.character_profile(p, c)
             if r:
                 profiles[c] = judge.speaker_embed([r["audio"]])
@@ -1456,7 +1479,7 @@ class DubJobs:
         for i in range(0, len(lines), 8):
             if self._checkpoint():
                 return
-            chunk = lines[i:i + 8]
+            chunk = [spoken_line(l) for l in lines[i:i + 8]]
             report(f"Контролёр: проверка {i}/{len(lines)}", i, len(lines))
             files = [str(p.dir / l["gen"]) for l in chunk]
             saved = [(l["info"] or {}).get("dry_check") or {} for l in chunk]
@@ -1477,7 +1500,7 @@ class DubJobs:
                     orig_emo, orig_ev = self._orig_judge(p, l) if not quick else (None, None)
                     cons, floor = None, None
                     stored = l["info"] or {}
-                    if stored.get("reference_policy") in (2, REFERENCE_POLICY) and stored.get("consistency") is not None:
+                    if stored.get("reference_policy") in (2, 3, REFERENCE_POLICY) and stored.get("consistency") is not None:
                         cons, floor = stored["consistency"], stored["consistency_floor"]
                     elif k in embs:
                         centroid, floor = self._ru_voice(p, l["char"])
@@ -1485,8 +1508,10 @@ class DubJobs:
                     stats = saved[k].get("f0")
                     if stats is None:
                         stats = audio.f0_stats(*audio.read(p.dir / l["gen"]))
+                    plan = stored.get("plan") or {}
+                    profile = None if plan.get("donor") and not plan.get("timbre") else profiles.get(l["char"])
                     res = judge.judge_line(str(p.dir / l["gen"]), l["ru"], str(p.dir / l["orig"]),
-                                           profiles.get(l["char"]), heard=h, orig_emotion=orig_emo, orig_events=orig_ev,
+                                           profile, heard=h, orig_emotion=orig_emo, orig_events=orig_ev,
                                            full=not quick, profile_f0=saved[k].get("target_pitch") or self.profile_f0(p, l["char"]),
                                            consistency=cons, cons_floor=floor, pron=prons[k],
                                            gen_stats=stats, orig_stats=self._orig_stats(p, l),
@@ -1496,6 +1521,8 @@ class DubJobs:
                     res = {"score": 0, "verdict": "rework", "reasons": [f"проверка не удалась: {e}"], "problems": []}
                 info = dict(l["info"] or {})
                 info["judge"] = res
+                if any(x.get("code") == "emotion" for x in res.get("problems", [])):
+                    info["fit"] = {**(info.get("fit") or {}), "requires_review": True}
                 p.update_line(l["id"], info=info)
         stats_cache = getattr(self, "_orig_stats_cache", {}).get(p.id)
         if stats_cache:
@@ -1525,7 +1552,7 @@ class DubJobs:
                     j = l["info"].get("judge") or {}
                     diag = "\n".join([l["info"]["fix"]["plan"], *(j.get("reasons") or []),
                                        f"В оригинале: {director.describe_orig(l['info'].get('style'))}"])
-                    d = director.fix(tr, l, diag, (l["info"] or {}).get("delivery"))
+                    d = director.fix(tr, spoken_line(l), diag, (l["info"] or {}).get("delivery"))
                     if d:
                         info = dict(l["info"])
                         info["fix"] = {**info["fix"], "delivery": d, "plan": info["fix"]["plan"] + f"; режиссёр: «{d['note']}»"}
@@ -1542,12 +1569,18 @@ class DubJobs:
             return
         self._finish(gid, f"Контролёр: проверено {len(lines)}, требуют доработки {len(rework)}")
 
-    _style_cache: dict = {}
+
 
     def _style_params(self, p: Project, line: dict, engine: str) -> dict:
         """Подача под оригинал: эмоция (классификатор), громкость относительно обычной речи персонажа,
         темп, паузы и динамика (по огибающей оригинала). CustomVoice получает инструкцию словами,
 запасной CustomVoice — инструкцию словами."""
+        cached = self._style_cache.get((p.id, line["id"])) or (line.get("info") or {}).get("style")
+        if cached and engine == "ru" and "emotion_conf" in cached:
+            if len(self._style_cache) >= 2000:
+                self._style_cache.pop(next(iter(self._style_cache)))
+            self._style_cache[(p.id, line["id"])] = cached
+            return {"emotion": cached["emotion"], "emotion_conf": cached["emotion_conf"]}
         emo, conf = "neutral", 0.0
         if self._judge_ready_quiet():
             try:
@@ -1569,7 +1602,7 @@ class DubJobs:
         style = {"emotion": emo, "emotion_conf": round(conf, 2), "loud": round(loud, 1), **feat,
                  "tags": [t for t, on in (("fast", fast), ("slow", slow), ("pauses", pauses),
                                           ("expressive", expressive), ("flat", flat)) if on]}
-        self._style_cache[line["id"]] = style
+        self._style_cache[(p.id, line["id"])] = style
         if len(self._style_cache) > 2000:
             self._style_cache.pop(next(iter(self._style_cache)))
         note = _parse_note((p.get("char_notes") or {}).get(line["char"]))
@@ -1581,7 +1614,7 @@ class DubJobs:
                     "temperature": 0.8}
         if engine == "ru":
             temp = 0.9 if emo not in ("neutral", "calm") else 0.8
-            return {"emotion": emo, "temperature": note.get("temperature", temp)}
+            return {"emotion": emo, "emotion_conf": conf, "temperature": note.get("temperature", temp)}
         if engine != "custom":
             return {"emotion": emo, "rate": "fast" if fast else "slow" if slow else None}
         parts = [EMOTION_INSTRUCT.get(emo, "")]
@@ -1704,7 +1737,8 @@ class DubJobs:
             plan = performance.analyse(path, [], effects=effects)
             plan["warnings"].append(f"Анализ оригинала: {error}")
         finally:
-            asr.unload()
+            if not line.get("_reuse_asr"):
+                asr.unload()
         info["performance"] = plan
         line["info"] = info
         p.update_line(line["id"], info=info)
@@ -1738,7 +1772,9 @@ class DubJobs:
         room = None
         if acoustics.wants_room(mode) and not (src.get("effect_stems") or {}).get("impulse"):
             try:
-                room = acoustics.analyse_room(orig, orig_sr, mode)
+                if "_room" not in line:
+                    line["_room"] = acoustics.analyse_room(orig, orig_sr, mode)
+                room = line["_room"]
                 if room:
                     wav = acoustics.apply_room(wav, sr, room, seed=zlib.crc32(line["id"].encode()) & 0xFFFF)
             except Exception as e:
@@ -1828,7 +1864,7 @@ class DubJobs:
         if key not in cache:
             emo = None
             if self._judge_ready_quiet():
-                st = self._style_cache.get(line["id"])
+                st = self._style_cache.get((p.id, line["id"]))
                 if st and st.get("emotion_conf") is not None:
                     emo = (st["emotion"], st["emotion_conf"])
                 else:
@@ -1852,11 +1888,12 @@ class DubJobs:
         return judge.VE_WEIGHTS.exists() and models.path("judge-emotion8") is not None
 
     def _render(self, gid: str, p: Project, char: str, lines: list[dict], out_dir: Path, seed: int | None = None,
-                plan: dict | None = None, timbre: bool = True, take: int = 0, dry: bool = False) -> tuple[list[str], float | None]:
+                plan: dict | None = None, timbre: bool = True, take: int = 0, dry: bool = False,
+                raw_takes=None, on_progress=None) -> tuple[list[str], float | None]:
         """Озвучить реплики персонажа в out_dir по его плану (timbre=False — тот же план без переноса тембра);
         зёрна — как у полной озвучки для прогона take (line_seed), если seed не задан явно.
         Вернуть файлы и среднюю похожесть на персонажа."""
-        from . import judge, tts
+        from . import judge, pron, tts
         plan = dict(plan or self.voice_plan(p, char))
         if not timbre:
             plan.update(timbre=False, rvc=None)
@@ -1866,26 +1903,60 @@ class DubJobs:
         outs = []
         ref = self.line_ref(p, lines[0], plan) if lines else None
         note = (p.get("char_notes") or {}).get(char)
-        # Как полная озвучка: несколько вариантов реплики, берётся ближайший к постоянному голосу персонажа.
+        # Оценка по исходной интонации, тембру и произношению до примесей из оригинала.
         # Иначе проба — один случайный вариант и звучит иначе, чем потом в игре.
         n_cand = CANDIDATES.get(self.settings(gid)["quality"], 3) if src in ("ru", "custom") else 1
-        centre = self._ru_voice(p, char, plan["timbre"], ref)[0] if n_cand > 1 and judge.ecapa_ready() else None
+        centre, floor = self._ru_voice(p, char, plan["timbre"], ref) if n_cand > 1 and judge.ecapa_ready() else (None, None)
+        check_words = n_cand > 1 and self._judge_ready(gid) and pron.ready()
+        batch_size = min(n_cand, 3) if check_words else n_cand
         picked = []
-        for l in lines:  # по одной: у каждой реплики своя подача под эмоцию оригинала
+        for index, l in enumerate(lines):
+            def progress(part, message):
+                if on_progress:
+                    on_progress(index, part, message)
+                    if self._checkpoint():
+                        raise InterruptedError("Проверка остановлена")
+
+            progress(0, "анализ подачи")
             params = {"speaker": ref.get("speaker"), **self._style_params(p, l, src)}
             deliv = (l["info"] or {}).get("delivery") or {}
             text = deliv.get("text") if deliv.get("text") and director_same(deliv["text"], l["ru"]) else l["ru"]
             if src == "ru":
                 params["temperature"] = 0.75 + 0.05 * min(3, int(deliv.get("intensity") or 0))
                 params["subtalker_dosample"] = False
-            count = n_cand if centre is not None else 1
-            cands = tts.synthesize(src, [text] * count, [ref] * count,
-                                   [max((l["duration"] or 2) * 2, 3) + len(l["ru"]) * 0.03] * count, params,
-                                   seed=line_seed(l["id"], take, 0) if seed is None else seed)
-            voiced = [self._apply_voice(p, l, plan, w, r, note) for w, r in cands]
+            acting = donors.acting_reference(ref, params, deliv)
+            count = n_cand if centre is not None or check_words else 1
+            # Калибровка сравнивает одни и те же исходные дубли до и после RVC.
+            # Кэш живёт только в пределах одного сравнения, без файлов и тензоров GPU.
+            key = (index, l["id"])
+            cands = raw_takes.pop(key, []) if raw_takes is not None and timbre else []
+            start_seed = line_seed(l["id"], take, 0) if seed is None else seed
+            maxlen = max((l["duration"] or 2) * 2, 3) + len(l["ru"]) * 0.03
+            for start in range(len(cands), count, batch_size):
+                size = min(batch_size, count - start)
+                progress(0.6 * start / count, f"синтез, готово дублей {start} из {count}")
+                cands.extend(tts.synthesize(src, [text] * size, [acting] * size, [maxlen] * size, params,
+                                            seed=start_seed + start))
+            if raw_takes is not None and not timbre:
+                raw_takes[key] = cands
+            voiced = []
+            for k, (w, r) in enumerate(cands):
+                if plan["timbre"]:
+                    start = 0 if raw_takes is not None else 0.6
+                    progress(start + (0.9 - start) * k / len(cands), f"перенос тембра, дубль {k + 1} из {len(cands)}")
+                voiced.append(self._apply_voice(p, l, plan, w, r, note))
+            progress(0.9, "сравнение дублей")
             best = 0
             if len(voiced) > 1:
-                best = int(np.argmax(judge.ecapa_embed(voiced) @ centre))
+                similarities = judge.ecapa_embed(voiced) @ centre if centre is not None else [None] * count
+                checks = pron.check(voiced, [l["ru"]] * count, mixed=False) if check_words else [None] * count
+                original = self._orig_profile(p, l)
+                costs = [judge.delivery_cost(original, audio.pitch_profile(w, sr),
+                                             len(w) / sr / max(l.get("duration") or 0.3, 0.3)) for w, sr in voiced]
+                def sample_score(k):
+                    bad = checks[k] and checks[k].get("words") and checks[k]["cer"] > pron.ACCENT_CER
+                    return judge.rank_take({"codes": ["accent"] if bad else []}, similarities[k], floor, checks[k], costs[k])
+                best = max(range(len(voiced)), key=sample_score)
             picked.append(best)
             outs.append(voiced[best])
         self._last_render_picked = picked
@@ -1909,6 +1980,7 @@ class DubJobs:
         главных персонажей → пробы."""
         from . import accel, asr, engines, timbre, tts
         accel.require_gpu()
+        self._ensure_originals(gid)
         p, report = self.project(gid), self._progress(gid)
         if not p.get("extracted_at") or not p.stats()["total"]:
             self._do_extract(gid)
@@ -1992,6 +2064,9 @@ class DubJobs:
             chars = [c for c in chars if c["id"] == only_char] or [c for c in p.characters() if c["id"] == only_char]
         self._release_translator()
         asr.unload()
+        sample_groups = {c["id"]: [spoken_line(l) for l in self._sample_lines(p, c["id"])] for c in chars}
+        if self._director_ready(gid):
+            self._do_direct(gid, [l for group in sample_groups.values() for l in group])
         prev = p.get("samples") if only_char else None
         variant = self.variant_info(gid)
         result = {"engine": variant.get("source"), "variant": variant, "at": time.time(), "partial": bool(only_char),
@@ -2000,14 +2075,23 @@ class DubJobs:
             if self._checkpoint():
                 return
             report(f"Пробы голосов: {c['name']} ({i}/{len(chars)})", i - 1, len(chars))
-            lines = self._sample_lines(p, c["id"])
+            lines = sample_groups[c["id"]]
             if not lines:
                 continue
             try:
                 plan = self._checked_voice_plan(gid, p, c["id"])
                 if self._checkpoint():
                     return
-                files, sim = self._render(gid, p, c["id"], lines, p.dir / "samples" / _safe(c["id"]), plan=plan, take=take)
+                def sample_progress(index, part, detail):
+                    report(f"Пробы · {c['name']} ({i}/{len(chars)}) · реплика {index + 1}/{len(lines)} · {detail}",
+                           round(100 * (i - 1 + (index + part) / len(lines))), 100 * len(chars))
+
+                files, sim = self._render(gid, p, c["id"], lines, p.dir / "samples" / _safe(c["id"]),
+                                          plan=plan, take=take, on_progress=sample_progress)
+            except InterruptedError:
+                if self.cancel_flag.is_set():
+                    return
+                raise
             except Exception as e:
                 result["chars"].append({"id": c["id"], "name": c["name"], "error": str(e)[:200], "items": []})
                 continue
@@ -2263,7 +2347,7 @@ class DubJobs:
             plan = {"round": int((info.get("fix") or {}).get("round") or 0) + 1, "problems": ["user"], "extra": 3,
                     "plan": f"По вашему указанию: «{note}»", "steps": []}
             if tr is not None:
-                d = director.fix(tr, l, f"Указание режиссёра-человека: {note}", info.get("delivery"))
+                d = director.fix(tr, spoken_line(l), f"Указание режиссёра-человека: {note}", info.get("delivery"))
                 if d:
                     plan["delivery"] = d
                     plan["temperature"] = d.get("temperature")
@@ -2300,9 +2384,24 @@ class DubJobs:
         self._finish(gid, f"Импортировано реплик с озвучкой: {res['audio']} из {res['matched']}{miss}. "
                           "Послушайте и нажмите «Установить в игру»")
 
+    def _do_clear_dub(self, gid: str, restore: bool = False):
+        p = self.project(gid)
+        installed = self._adapter(gid).is_installed(p, self._game(gid)) or p.get("installed_at")
+        if installed:
+            if not restore:
+                raise RuntimeError("Озвучка уже установлена. Обновите проект и подтвердите возврат оригинала.")
+            self._do_uninstall(gid)
+        self._progress(gid)("Удаление записей и проб…")
+        p.clear_dub()
+        self._finish(gid, "Оригинал восстановлен, записи и пробы удалены" if installed else
+                     "Записи и пробы удалены. Переводы и голоса сохранены")
+
     def _do_uninstall(self, gid: str):
         p = self.project(gid)
-        self._adapter(gid).uninstall(p, self._game(gid), self._progress(gid))
+        adapter, game = self._adapter(gid), self._game(gid)
+        adapter.uninstall(p, game, self._progress(gid))
+        if adapter.is_installed(p, game):
+            raise RuntimeError("Не удалось вернуть оригинал. Записи проекта сохранены.")
         p.set("installed_at", None)
         p.set("installed_count", 0)
         self._finish(gid, "Русская озвучка удалена, игра вернулась к оригиналу")

@@ -93,7 +93,7 @@ def compare(text: str, heard: str, *, mixed: bool = True) -> dict:
         w, h = " ".join(want[i1:i2]), " ".join(got[j1:j2])
         if w.replace(" ", "") == h.replace(" ", ""):
             continue  # слово просто разбито пробелом
-        if tag == "insert" and len(h) <= 2:
+        if tag == "insert" and len(h) <= 2 and (mixed or 0 < i1 < len(want)):
             continue
         bad.append((w or "—", h or "—"))
     return {"cer": round(c, 3), "heard": " ".join(got), "words": bad[:6]}

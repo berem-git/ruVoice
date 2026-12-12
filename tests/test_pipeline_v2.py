@@ -94,6 +94,7 @@ class SettingsTests(ProjectCase):
         heard = "И никто не торопился. Соберись, Клэр. Соберись."
         self.assertEqual(pron.compare(text, heard)["cer"], 0)
         result = pron.compare(text, heard, mixed=False)
+        self.assertTrue(pron.compare("А мама у тебя какая?", "ся а мама у тебя какая", mixed=False)["words"])
         self.assertGreater(result["cer"], 0.8)
         self.assertEqual(result["words"], [("—", "и никто не торопился")])
 
@@ -248,6 +249,61 @@ class VoicePlanTests(PlanCase):
 
 
 class GenerateTests(PlanCase):
+    def test_calibration_reuses_all_raw_takes_and_reports_progress(self):
+        self.accept_hero()
+        lines = self.p.lines(ids=["h00", "h01"])
+        takes, steps = {}, []
+        with patch("ruvoice.judge.ecapa_ready", return_value=True), \
+                patch.object(self.jobs, "_ru_voice", return_value=(np.ones(1), 0.5)), \
+                patch("ruvoice.judge.ecapa_embed", side_effect=lambda items: np.ones((len(items), 1))), \
+                patch("ruvoice.audio.pitch_profile", return_value=(120, 1, [])), \
+                patch("ruvoice.audio.f0_median", return_value=120):
+            for use in (False, True):
+                self.jobs._render(self.gid, self.p, "hero", lines, self.p.dir / str(use), timbre=use,
+                                  dry=True, raw_takes=takes, on_progress=lambda i, f, msg: steps.append((i, f, msg)))
+        self.assertEqual(sum(len(call["texts"]) for call in self.synth_calls), 6)
+        self.assertEqual(self.convert.call_count, 6)
+        self.assertEqual(takes, {})
+        self.assertTrue(any("перенос тембра" in msg and i == 1 for i, _, msg in steps))
+
+    def test_acted_adaptation_preserves_subtitle_and_identity(self):
+        self.accept_hero()
+        original = self.p.line("h00")["ru"]
+        self.p.update_line("h00", info={"adaptation": "Беги!", "delivery": {"style": "angry", "text": "Беги!"}})
+        self.jobs._do_generate(self.gid, ids=["h00", "h01"])
+        row = self.p.line("h00")
+        self.assertEqual(row["ru"], original)
+        self.assertEqual(row["info"]["adaptation"], "Беги!")
+        self.assertEqual(row["info"]["plan"]["style"], "angry")
+        self.assertEqual(self.p.line("h01")["info"]["plan"]["style"], "calm")
+        self.assertEqual(row["info"]["voice_key"], self.p.line("h01")["info"]["voice_key"])
+        self.assertIn("Беги!", [text for call in self.synth_calls for text in call["texts"]])
+
+    def test_director_suggests_but_does_not_replace_subtitles(self):
+        from ruvoice import director
+        tr = Mock()
+        tr._chat.return_value = '{"r":[{"id":1,"text":"Беги!","style":"shout","shorter":"Бежим!"}]}'
+        result = director.direct(tr, [{"id":"x", "ru":"Нам нужно бежать!", "seconds":1}])["x"]
+        self.assertEqual(result["text"], "Нам нужно бежать!")
+        self.assertEqual(result["shorter"], "Бежим!")
+        self.assertEqual(result["style"], "shout")
+
+    def test_melody_cannot_outweigh_wrong_words(self):
+        from ruvoice.judge import delivery_cost, rank_take
+        question = (180., 2., [-2, -1, 0, 1, 2])
+        statement = (180., 2., [2, 1, 0, -1, -2])
+        cost = delivery_cost(question, statement, 1.4)
+        self.assertGreater(cost, delivery_cost(question, question, 1))
+        self.assertGreater(rank_take({"score": 90}, .76, .5, None, cost),
+                           rank_take({"score": 100, "codes": ["words"]}, .9, .5, None, 0))
+
+    def test_judge_accepts_samples_without_temporary_files(self):
+        from ruvoice.judge import judge_line
+        clip = (tone(1.0, 24000), 24000)
+        with patch("ruvoice.audio.read", side_effect=AssertionError("disk read")):
+            result = judge_line(clip, "Привет", clip, None, full=False)
+        self.assertEqual(result["ratio"], 1.)
+
     def test_generate_converts_timbre_only_for_main(self):
         self.accept_hero()
         with patch.object(self.jobs, "_target_pitch", return_value=120.0), patch("ruvoice.audio.f0_median", return_value=150.0):

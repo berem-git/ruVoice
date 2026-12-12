@@ -146,6 +146,8 @@ def analyze(root: str, max_files: int = 400_000) -> dict:
         try:
             entries = os.scandir(current)
         except OSError:
+            if not rel:
+                raise
             continue
         with entries:
             for e in entries:

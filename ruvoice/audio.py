@@ -319,18 +319,24 @@ def speech_offset(data: np.ndarray, sr: int, start: float, end: float, rel_db: f
 
 
 def f0_stats(data: np.ndarray, sr: int, max_sec: float = 20.0) -> tuple[float, float]:
+    return pitch_profile(data, sr, max_sec)[:2]
+
+
+def pitch_profile(data: np.ndarray, sr: int, max_sec: float = 20.0) -> tuple[float, float, list[float]]:
     """(медианная высота голоса в Гц, размах интонации в полутонах — стандартное отклонение log-f0).
     Размах показывает, насколько «живая» подача: крик и волнение — широкий, ровная речь — узкий."""
     try:
         import librosa
         w = resample(trim_silence(data, sr), sr, 16000)[: int(max_sec * 16000)]
         if len(w) < 8000:
-            return 0.0, 0.0
+            return 0.0, 0.0, []
         f0, voiced, _ = librosa.pyin(w.astype(np.float32), fmin=60, fmax=500, sr=16000, frame_length=1024)
         f0 = f0[voiced & np.isfinite(f0)]
         if f0.size <= 10:
-            return 0.0, 0.0
+            return 0.0, 0.0, []
         st = 12 * np.log2(f0)
-        return float(np.median(f0)), float(np.std(st))
+        # Нормируем по звучащим кадрам, чтобы паузы и длина перевода не смещали конец фразы.
+        contour = [round(float(np.median(part) - np.median(st)), 2) for part in np.array_split(st, 5)] if len(st) >= 25 else []
+        return float(np.median(f0)), float(np.std(st)), contour
     except Exception:
         return 0.0, 0.0

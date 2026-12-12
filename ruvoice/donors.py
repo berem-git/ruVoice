@@ -14,6 +14,7 @@ import numpy as np
 
 BANK_DIR = Path(__file__).parent / "donors"
 STYLES = ("calm", "angry", "sad")
+ACTOR_STYLES = STYLES + ("happy", "fearful", "whisper", "shout")
 BAND_SEMITONES = 4.0     # кандидаты — доноры в пределах стольких полутонов от голоса персонажа
 REPICK_SEMITONES = 6.0   # закреплённый автоматически донор дальше этого от голоса персонажа подбирается заново
 _STYLE_BY_EMOTION = {"angry": "angry", "disgust": "angry", "sad": "sad", "fearful": "sad"}
@@ -29,8 +30,14 @@ def load(bank_dir=BANK_DIR) -> list[dict]:
         data = json.loads(manifest.read_text("utf-8"))
     except (OSError, ValueError):
         return []
-    return [{**d, "dir": str(bank_dir)} for d in data.get("donors", [])
+    entries = [{**d, "dir": str(bank_dir)} for d in data.get("donors", [])
             if d.get("id") and (d.get("clips") or {}).get("calm")]
+
+    if Path(bank_dir) == BANK_DIR:
+        from .paths import DATA_DIR
+        for folder in sorted((DATA_DIR / "actors").glob("actor_*")):
+            entries.extend(load(folder))
+    return entries
 
 
 def by_id(bank: list[dict], donor_id: str | None) -> dict | None:
@@ -134,7 +141,7 @@ def assigned(jobs, p, char: str) -> dict:
         return cur
     emb = _profile_embedding(jobs, p, char)
     from . import judge
-    donor_id = pick(bank, f0, emb, lambda path: judge.ecapa_embed([str(path)])[0])
+    donor_id = pick([d for d in bank if d.get("gender") != "local"], f0, emb, lambda path: judge.ecapa_embed([str(path)])[0])
     if donor_id is None:
         raise RuntimeError("Донорский банк пуст: нет ruvoice/donors/manifest.json")
     donor = by_id(bank, donor_id)
@@ -205,3 +212,66 @@ def audition(jobs, p, char: str, lines: list[dict]):
     table[char] = {**current, "id": best["id"], "pitch": pitch_shift(target, best["f0"]), "audition": 1}
     p.set("donors", table)
     print(f"Пробы русского образца «{char}»: {first['id']} → {best['id']}", flush=True)
+
+
+def acting_reference(base, params, delivery):
+    """Выбираем только подачу того же актёра. При неопределённости сохраняем базовую."""
+    if not base.get("donor"):
+        return base
+    style = delivery.get("style")
+    if style not in ACTOR_STYLES:
+        emotion = params.get("emotion") if params.get("emotion_conf", 0) >= 0.65 else None
+        style = emotion if emotion in ACTOR_STYLES else style_for(emotion)
+    if style == "calm":
+        return base
+    donor = by_id(load(), base["donor"])
+    if not donor:
+        return base
+    if style == "shout" and style not in donor["clips"]:
+        style = "angry"
+    return reference(donor, style) if style in donor["clips"] else base
+
+
+def import_actor(name, recordings):
+    """Локальные записи с расшифровками. В банк попадает только полностью проверенный комплект."""
+    import base64
+    import io
+    import tempfile
+    import uuid
+    import soundfile as sf
+    from . import audio
+    from .paths import DATA_DIR
+
+    if not name.strip() or len(name) > 50 or not isinstance(recordings, dict) or "calm" not in recordings:
+        raise ValueError("Укажите имя и добавьте спокойную запись")
+    root = DATA_DIR / "actors"
+    root.mkdir(parents=True, exist_ok=True)
+    key = "actor_" + uuid.uuid4().hex
+    clips = {}
+    with tempfile.TemporaryDirectory(dir=root) as work:
+        folder = Path(work) / "voice"
+        folder.mkdir()
+        for style, rec in recordings.items():
+            if style not in ACTOR_STYLES or not isinstance(rec, dict):
+                raise ValueError("Неизвестный тип записи")
+            text, content = rec.get("text"), rec.get("audio")
+            if not isinstance(text, str) or not 2 <= len(text.strip()) <= 500 or not isinstance(content, str) or len(content) > 8400000:
+                raise ValueError("Для каждого файла нужна расшифровка. Размер файла до 6 МБ")
+            with sf.SoundFile(io.BytesIO(base64.b64decode(content, validate=True))) as f:
+                sr = f.samplerate
+                if f.format not in ("FLAC", "WAV", "WAVEX") or not 16000 <= sr <= 96000 or f.channels > 2 or not 2 <= len(f)/sr <= 15:
+                    raise ValueError("Нужен WAV или FLAC от 2 до 15 секунд, 16–96 кГц, моно или стерео")
+                wav = f.read(dtype="float32", always_2d=True).mean(axis=1)
+            if not np.isfinite(wav).all() or np.max(np.abs(wav)) < 0.01:
+                raise ValueError("Проверьте уровень записи")
+            wav = audio.resample(wav, sr, 24000)
+            if style == "calm":
+                f0 = round(audio.f0_median(wav, 24000), 1)
+                if not f0:
+                    raise ValueError("Не удалось определить высоту спокойного голоса")
+            sf.write(folder / (style + ".flac"), wav, 24000)
+            clips[style] = {"file": style + ".flac", "text": text.strip()}
+        actor = {"id": key, "name": name.strip(), "gender": "local", "age": "adult", "f0": f0, "clips": clips}
+        (folder / "manifest.json").write_text(json.dumps({"donors": [actor]}, ensure_ascii=False), "utf8")
+        folder.rename(root / key)
+    return key

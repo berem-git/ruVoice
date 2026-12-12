@@ -14,6 +14,32 @@ except ImportError:  # discover -s tests
     from test_pipeline_v2 import PlanCase
 
 
+class RecheckTests(unittest.TestCase):
+    def test_manual_analysis_reports_changes_and_preserves_last_good_result(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from ruvoice.api import create_app
+        from ruvoice.library import Library
+        from ruvoice.jobs import Jobs
+
+        with TemporaryDirectory() as temp:
+            folder = Path(temp) / "game"
+            folder.mkdir()
+            lib = Library(Path(temp) / "library.json")
+            game = lib.add_manual(str(folder))
+            url = f"/api/games/{game['id']}/analyze"
+            with TestClient(create_app(lib, Jobs(lib))) as client:
+                self.assertTrue(client.post(url).json()["changed"])
+                self.assertFalse(client.post(url).json()["changed"])
+                (folder / "game.exe").touch()
+                result = client.post(url).json()
+                self.assertTrue(result["changed"])
+                self.assertEqual(result["files"], 1)
+                folder.rename(Path(temp) / "moved")
+                self.assertEqual(client.post(url).status_code, 404)
+                self.assertEqual(game["analysis"]["files"], 1)
+
+
 class ProjectInfoTests(PlanCase):
     def setUp(self):
         super().setUp()

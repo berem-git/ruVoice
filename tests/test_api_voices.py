@@ -52,6 +52,15 @@ class VoicesApiTests(unittest.TestCase):
             p.stop()
         self.tmp.cleanup()
 
+    def test_adaptation_keeps_official_words_and_resets_rating(self):
+        self.p.update_line("h00", ru="Нам нужно бежать!", status="approved", info={"judge": {}, "delivery": {}})
+        url = f"/api/projects/{self.gid}/line?id=h00"
+        row = self.client.patch(url, json={"adaptation": "Бежим!"}).json()
+        self.assertEqual(row["ru"], "Нам нужно бежать!")
+        self.assertEqual(row["status"], "translated")
+        self.assertEqual(row["info"], {"adaptation": "Бежим!"})
+        self.assertNotIn("adaptation", self.client.patch(url, json={"adaptation": ""}).json()["info"])
+
     def test_voices_api_lists_tier_donor_and_timbre(self):
         res = self.client.get(f"/api/projects/{self.gid}/voices")
         self.assertEqual(res.status_code, 200, res.text)

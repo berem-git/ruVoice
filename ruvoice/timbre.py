@@ -261,7 +261,9 @@ def calibrate(jobs, gid: str, char: str, holdout: list[dict]) -> dict:
         voices[char] = row
         p.set("voices", voices)
         return res
-    report(f"Тембр «{name}»: контроль на {len(holdout)} репликах…")
+    n = len(holdout)
+    total = 100 * (2 * n + 1)
+    report(f"Тембр «{name}» · подготовка проверки", 0, total)
     calib = p.dir / "voices" / _safe(char) / "rvc" / "calib"
     shutil.rmtree(calib, ignore_errors=True)
     candidate = {"method": "rvc", "pth": str(p.dir / row["pth"]),
@@ -269,9 +271,17 @@ def calibrate(jobs, gid: str, char: str, holdout: list[dict]) -> dict:
     plan = jobs.voice_plan(p, char, rvc=candidate)  # план «как будто модель принята»: донор + тембр
     res["donor"] = (plan.get("donor") or {}).get("id")
     files = {}
+    takes = {}
     for tag, use in (("base", False), ("rvc", True)):
-        files[tag], sim = jobs._render(gid, p, char, holdout, calib / tag, plan=plan, timbre=use, dry=True)
+        def progress(index, part, detail):
+            phase = "с тембром" if use else "без тембра"
+            report(f"Тембр «{name}» · {phase} · реплика {index + 1}/{n} · {detail}",
+                   round(100 * ((n if use else 0) + index + part)), total)
+
+        files[tag], sim = jobs._render(gid, p, char, holdout, calib / tag, plan=plan, timbre=use, dry=True,
+                                       raw_takes=takes, on_progress=progress)
         res[f"sim_{tag}"] = None if sim is None else round(float(sim), 3)
+    report(f"Тембр «{name}» · проверка произношения и высоты голоса", total - 100, total)
     if pron.ready():
         for tag in ("base", "rvc"):
             checks = pron.check([str(p.dir / f) for f in files[tag]], [l["ru"] for l in holdout], mixed=False)
@@ -306,4 +316,5 @@ def calibrate(jobs, gid: str, char: str, holdout: list[dict]) -> dict:
                         "n": len(sims), "sims": []}
         p.set("ru_voice", all_rv)
     print(f"контроль тембра «{name}»: {res}", flush=True)
+    report(f"Тембр «{name}» · {res['reason']}", total, total)
     return res

@@ -156,3 +156,23 @@ class BankPitchTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ActorImportTests(unittest.TestCase):
+    def test_import_is_local_and_atomic(self):
+        import base64
+        import io
+        import soundfile as sf
+        import numpy as np
+        from ruvoice import donors
+        stream = io.BytesIO()
+        sf.write(stream, np.sin(np.arange(72000) * 0.05) * 0.5, 24000, format="WAV")
+        rec = {"text": "Доброе утро.", "audio": base64.b64encode(stream.getvalue()).decode()}
+        with tempfile.TemporaryDirectory() as tmp, patch("ruvoice.paths.DATA_DIR", Path(tmp)), patch("ruvoice.audio.f0_median", return_value=180):
+            with self.assertRaises(ValueError):
+                donors.import_actor("Голос", {"calm": rec, "angry": {}})
+            self.assertEqual(list((Path(tmp) / "actors").iterdir()), [])
+            key = donors.import_actor("Голос", {"calm": rec})
+            base = donors.reference(donors.by_id(donors.load(), key), "calm")
+            self.assertTrue(Path(base["audio"]).is_file())
+            self.assertEqual(donors.acting_reference(base, {}, {"style": "sad"}), base)

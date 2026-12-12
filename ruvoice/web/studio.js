@@ -12,7 +12,7 @@ const LINE_STATUS = {
 const STEP_NAMES = {
   extract: "Извлечение реплик", transcribe: "Распознавание речи", translate: "Перевод",
   generate: "Озвучка", judge: "Контролёр качества", train_voice: "Обучение тембра", engineexport: "Экспорт озвучки", import: "Импорт озвучки", speakers: "Кто говорит", redirect: "Переозвучка по указанию", direct: "Режиссёр", events_pass: "Смех и вздохи из оригинала", screen: "Отсев неречевых реплик",
-  prepare: "Подготовка", samples: "Пробы голосов", install: "Установка в игру", uninstall: "Удаление озвучки",
+  prepare: "Подготовка", samples: "Пробы голосов", install: "Установка в игру", uninstall: "Возврат оригинала", clear_dub: "Удаление озвучки",
   restore_originals: "Возврат оригиналов",
 };
 const studio = { gid: null, info: null, view: "flow", timer: null, filters: { status: "", char: "", q: "", offset: 0 } };
@@ -67,13 +67,14 @@ async function refreshStudio() {
 
 async function pollStudio() {
   if (!studio.gid) return;
+  const gid = studio.gid;
   const info = await api("GET", projUrl("")).catch(() => null);
-  if (!info) return;
+  if (!info || gid !== studio.gid) return;
   const st = info.status, old = studio.info?.status;
   const finished = old && (old.running || old.queued.length) && !st.running && !st.queued.length;
   const changed = studio.view === "lines" ? finished
     : !old || st.running !== old.running || st.task !== old.task || st.queued.length !== old.queued.length || st.paused !== old.paused
-      || st.message !== old.message || JSON.stringify(info.stats) !== JSON.stringify(studio.info.stats)
+      || st.message !== old.message || st.done !== old.done || st.total !== old.total || JSON.stringify(info.stats) !== JSON.stringify(studio.info.stats)
       || JSON.stringify(info.samples?.at) !== JSON.stringify(studio.info.samples?.at)
       || info.installed !== studio.info.installed || info.prepared !== studio.info.prepared
       || JSON.stringify(info.review) !== JSON.stringify(studio.info.review)
@@ -116,7 +117,7 @@ function renderStudio() {
         h("div", { class: "muted small" }, studio.info.adapter ? `Способ: ${studio.info.adapter.name}` : "Для этой игры пока нет способа")),
       powerControl(),
       h("div", { id: "jobbar", class: "jobbar" })),
-    h("nav", { id: "stepper", class: "stepper" }),
+    h("nav", { id: "stepper", class: "stepper", "aria-label": "Этапы проекта" }),
     h("div", { id: "studio-body", class: "studio-body" }));
   renderJobBar();
   renderStudioBody();
@@ -170,6 +171,7 @@ function renderJobBar() {
 function renderStudioBody() {
   const body = document.getElementById("studio-body");
   if (!body) return;
+  if (studio.view === "lines" && studio.info.adapter) renderStepper(stepsModel(studio.info));
   renderStudioBodyPreserving(studio.view === "lines" ? renderLines : renderFlow, body);
 }
 
@@ -234,30 +236,24 @@ function renderStepper(model) {
   if (!nav) return;
   const open = studio.step || model.current.n;
   nav.replaceChildren(
-    ...model.steps.map(st => h("button", { class: `stepbtn ${st.state} ${open === st.n ? "open" : ""}`, title: st.summary,
+    h("b", { class: "rail-label" }, "Этапы озвучки"),
+    ...model.steps.map(st => h("button", { class: `stepbtn ${st.state} ${!studio.tool && studio.view === "flow" && open === st.n ? "open" : ""}`, title: st.summary,
         onclick: () => selectStep(st.n) },
       h("span", { class: "num" }, st.state === "done" ? "✓" : st.state === "running" ? h("span", { class: "spinner tiny" }) : st.n),
-      h("span", { class: "t" }, st.title))),
+      h("span", { class: "t" }, st.title, h("small", {}, ({done:"Готово", running:"В работе", active:st === model.current ? "Текущий этап" : "Доступно", pending:"Впереди"})[st.state])))),
     h("div", { class: "tools" },
-      ...Object.entries(TOOLS).map(([k, name]) => h("button", { class: `btn small ${studio.tool === k ? "on" : ""}`,
-        onclick: () => { studio.tool = studio.tool === k ? null : k; renderStudioBody(); } }, name)),
+      studio.info.exists && h("button", { class: "btn small" + (studio.view === "lines" ? " on" : ""), onclick: () => { studio.view = "lines"; studio.tool = null; renderStudio(); } }, "Все реплики"),
+      ...Object.entries(TOOLS).filter(([k]) => k === "voices" ? studio.info.characters?.length : studio.info.exists).map(([k, name]) => h("button", { class: `btn small ${studio.view === "flow" && studio.tool === k ? "on" : ""}`,
+        onclick: () => { studio.tool = studio.tool === k ? null : k; studio.view = "flow"; renderStudio(); } }, name)),
       h("button", { class: "btn small", onclick: openSystem }, "Система"),
-      studio.info.installed && uninstallButton(model.busy)));
+      uninstallButton(model.busy)));
 }
 
 function selectStep(number) {
   studio.step = number;
   studio.tool = null;
   studio.view = "flow";
-  renderStudioBody();
-}
-
-function stepRow(st) {
-  return h("button", { type: "button", class: `steprow ${st.state}`, onclick: () => selectStep(st.n) },
-    h("div", { class: "num" }, st.state === "done" ? "✓" : st.n),
-    h("b", {}, st.title),
-    h("span", { class: "sum muted" }, st.summary),
-    h("span", { class: "muted small" }, "развернуть"));
+  renderStudio();
 }
 
 function renderFlow(body) {
@@ -298,10 +294,17 @@ function renderFlow(body) {
     tool.open = true;
   }
   body.replaceChildren(
-    hardwareCard(info),
-    adapterNotes(info.adapter),
-    tool ? h("div", { class: "tool-drawer" }, tool) : "",
-    ...model.steps.map(st => st.n === open ? cards[st.key]() : stepRow(st)));
+    h("div", { class: "project-summary" },
+      h("div", {}, h("h2", {}, tool ? TOOLS[studio.tool] : model.steps[open - 1].title),
+        h("div", { class: "muted" }, tool ? info.game_name || "" : PREP_STAGES.includes(stage)
+          ? "Сейчас готовим голоса и пробы. Озвучка игровых реплик начнётся после подготовки." : model.steps[open - 1].summary)),
+      s.total > 0 && !PREP_STAGES.includes(stage) && h("div", { class: "completion" },
+        h("b", {}, generatedAll + " / " + (s.total - n("skipped"))), " озвучено",
+        h("progress", { max: Math.max(1, s.total - n("skipped")), value: String(generatedAll) }))),
+    tool || (open === 1 || modelsMissing() ? hardwareCard(info) : ""),
+    tool ? "" : cards[model.steps[open - 1].key](),
+    !tool && open === 1 ? adapterNotes(info.adapter) : "",
+    !tool && open !== model.current.n ? h("button", { class:"btn", onclick: () => selectStep(model.current.n) }, "К текущему этапу →") : "");
 }
 
 function card(num, title, text, actions, state) {
@@ -319,7 +322,8 @@ function stepPrepare(info, s, busy, stage) {
     const st = info.status, pct = st.total ? Math.round(st.done / st.total * 100) : null;
     return card(1, "Подготовка идёт", h("div", {},
       h("p", {}, st.message || "Работаем…"),
-      pct != null ? h("div", { class: "progress wide" }, h("div", { style: `width:${pct}%` })) : "",
+      pct != null && st.total > 0 ? h("div", {}, h("div", {class:"muted small"}, "Текущий этап · " + pct + "%"),
+        h("div", { class: "progress wide" }, h("div", { style: `width:${pct}%` }))) : "",
       h("p", { class: "muted small" }, "Реплики → русский текст → кто говорит → тембр главных → пробы. Это долго; программу можно свернуть.",
         info.settings?.auto_install ? " Режим «без прослушивания»: после подготовки игра озвучится и установится сама." : ""),
       h("p", { class: "muted small" }, "Программа проверяет русский образец голоса на нескольких фразах и подбирает высоту под персонажа.")),
@@ -327,16 +331,16 @@ function stepPrepare(info, s, busy, stage) {
   }
   if (!info.prepared) {
     const text = info.extracted
-      ? `Реплики уже извлечены (${s.total}). Осталось подготовить текст, обучить тембр главных персонажей и сделать пробы.`
-      : "Программа достанет реплики из игры, подготовит русский текст, разберётся, кто говорит, обучит тембр главных персонажей и покажет пробы. В игру ничего не записывается до вашего одобрения.";
-    return card(1, "Подготовка", h("div", {}, h("p", { class: "muted" }, text),
+      ? `RuVoice подготовит текст, обучит голоса главных персонажей и запишет по три реплики для сравнения.`
+      : "RuVoice найдёт диалоги, подберёт русские голоса и подготовит пробы. Вы сможете сравнить их с оригиналом перед озвучкой всей игры.";
+    return card(1, "Пробы голосов", h("div", {}, h("p", { class: "muted" }, text),
       autoInstallCheck(info)),
-      [h("button", { class: "btn primary big", disabled: busy || modelsMissing(), title: modelsMissing() ? "Сначала скачайте набор нейросетей (шаг 0)" : "", onclick: () => run("/prepare") }, info.extracted ? "Продолжить подготовку" : "Начать"),
+      [h("button", { class: "btn primary big", disabled: busy || modelsMissing(), title: modelsMissing() ? "Сначала скачайте набор нейросетей (шаг 0)" : "", onclick: () => run("/prepare") }, info.extracted ? "Продолжить подготовку" : "Подготовить пробы"),
        modelsMissing() && h("span", { class: "muted small" }, "Сначала скачайте нейросети в шаге 0")], "active");
   }
   const mains = plan.planned || [];
   const trained = mains.filter(c => c.trained).length;
-  const voicesNote = !plan.ready ? "Перенос тембра не установлен — все персонажи идут быстрым путём (клонирование с записи)."
+  const voicesNote = !plan.ready ? "Перенос тембра не установлен — все персонажи идут быстрым путём (русский образец)."
     : mains.length ? `Тембр обучен у ${trained} из ${mains.length} главных персонажей; остальные — быстрым путём.` : "";
   const noSubNote = s.total - s.with_official > 0 ? ` Без русских субтитров ${s.total - s.with_official} — они останутся с оригинальным голосом.` : "";
   return card(1, "Подготовка завершена",
@@ -360,10 +364,10 @@ function stepSamples(info, generatedAll, busy, preparing) {
   const decided = generatedAll > 0;
   const queued = (info.status.queued || []).includes("generate");
   const note = preparing ? h("p", { class: "muted small" }, "Подготовка ещё идёт: пробы появляются по мере обучения персонажей, уже готовые можно слушать. ",
-    queued ? "Озвучка всей игры уже в очереди и начнётся сама после подготовки." : "Кнопки «Нравится — озвучить всю игру» и «Переделать пробы» появятся после подготовки.") : "";
+    queued ? "Озвучка всей игры уже в очереди и начнётся сама после подготовки." : "Кнопки «Озвучить всю игру» и «Другой дубль» появятся после подготовки.") : "";
   const blocks = (sm.chars || []).map(c => h("div", { class: "sample-char" },
     h("div", { class: "sample-head" }, h("b", {}, c.name),
-      c.trained ? h("span", { class: "pill ok" }, "тембр обучен") : h("span", { class: "pill", title: c.reason || "" }, c.source ? `быстрый путь · ${c.source}` : "быстрый путь"),
+      c.trained ? h("span", { class: "pill ok" }, "тембр обучен") : h("span", { class: "pill", title: c.reason || "" }, c.source ? `Русский образец` : "быстрый путь"),
       c.similarity != null && h("span", { class: "muted small" }, `похожесть ${c.similarity.toFixed(2)}`),
       c.error && h("span", { class: "error" }, c.error)),
     (c.items || []).map(it => h("div", { class: "sample-row" },
@@ -372,12 +376,13 @@ function stepSamples(info, generatedAll, busy, preparing) {
     h("button", { class: "btn small", disabled: busy, onclick: () => run("/samples", { char: c.id }) }, "Обновить пробы этого голоса")));
   return card(2, "Послушайте персонажей", h("div", {},
     note,
-    h("p", { class: "muted" }, "Слева оригинал, справа русский. Нравится — озвучим всю игру. Нет — переделайте пробы (другой прогон) или смените донора во вкладке «Голоса»."),
+    (sm.chars || []).some(c => c.reference_policy !== 4) && h("p", { class:"callout" }, "Есть пробы из предыдущей версии. Обновите их, чтобы услышать новую подачу."),
+    h("p", { class: "muted" }, "Слева оригинал, справа русский. Сравните подачу. Чтобы выбрать другой образец или добавить свой, откройте «Голоса»."),
     h("div", { class: "samples" }, blocks)),
     preparing || (info.settings?.auto_install && (info.status.running || info.status.queued.length)) ? []
-      : decided ? [h("span", { class: "muted small" }, "Игра уже озвучена этим способом.")]
-      : [h("button", { class: "btn primary big", disabled: busy, onclick: () => runSteps(["generate"]) }, "👍 Нравится — озвучить всю игру"),
-         h("button", { class: "btn", disabled: busy, title: "Другой прогон: другие случайные зёрна у тех же реплик", onclick: () => run("/samples", { next: true }) }, "🔁 Переделать пробы"),
+      : decided ? [h("span", { class: "muted small" }, "Уже есть озвученные реплики.")]
+      : [h("button", { class: "btn primary big", disabled: busy, onclick: () => runSteps(["generate"]) }, "Озвучить всю игру"),
+         h("button", { class: "btn", disabled: busy, title: "Другой прогон: другие случайные зёрна у тех же реплик", onclick: () => run("/samples", { next: true }) }, "Другой дубль"),
          h("button", { class: "btn subtle", disabled: busy, onclick: () => confirm("Начать заново: текст и пробы пересоберутся, обученные голоса останутся. Продолжить?") && run("/restart") }, "↺ Начать заново")],
     decided ? "done" : "active");
 }
@@ -387,7 +392,7 @@ let reviewCache = { at: 0, data: null };
 function reviewPanel(info, busy) {
   const ready = Object.entries(info.review || {}).filter(([, st]) => st.state === "ready");
   if (!ready.length) return "";
-  const key = ready.map(([c, st]) => c + st.at).join("|");
+  const key = studio.gid + "|" + ready.map(([c, st]) => c + st.at).join("|");
   const box = h("div", { class: "review" },
     h("h4", {}, `Готовы целиком: ${ready.length} ${ready.length === 1 ? "персонаж" : "персонажа"} — послушайте и одобрите`),
     h("p", { class: "muted small" }, "Нравится — одобрить (пойдёт в установку). Нет — напишите, что поправить, и переозвучьте: комментарий станет указанием для нейросети."),
@@ -402,7 +407,12 @@ function reviewPanel(info, busy) {
         (r.samples || []).map(it => h("div", { class: "sample-row" },
           h("div", { class: "sample-text" }, h("div", {}, it.ru), h("div", { class: "muted small" }, it.en || "")),
           playBtn("orig", it.id, "Оригинал"), playBtn("gen", it.id, "Русский"), it.score != null ? h("span", { class: "muted small" }, `${it.score}`) : "")),
-        ta,
+        l.ru && h("div", { class: "muted small" }, "Субтитры · ", l.ru),
+        h("label", { class: "spoken" }, "Текст для озвучки", ta),
+        l.info?.delivery?.shorter && h("button", {class:"btn small", onclick: () => {
+          ta.value = l.info.delivery.shorter; ta.dispatchEvent(new Event("change"));
+        }}, "Выбрать короткий вариант — «" + l.info.delivery.shorter + "»"),
+        l.info?.adaptation && h("button", {class:"btn small", onclick: () => { ta.value = l.ru; ta.dispatchEvent(new Event("change")); }}, "Вернуть текст субтитров"),
         h("div", { class: "row" },
           h("button", { class: "btn primary", disabled: busy, onclick: async () => { await api("POST", projUrl("/review/approve"), { char: r.char, note: ta.value }); reviewCache = { at: 0, data: null }; refreshStudio(); } }, "👍 Одобрить персонажа"),
           h("button", { class: "btn", onclick: async () => { if (!confirm(`Переозвучить все реплики «${r.name}» заново с учётом комментария?`)) return; await api("POST", projUrl("/review/redo"), { char: r.char, note: ta.value }); reviewCache = { at: 0, data: null }; pollStudio(); } }, "🔁 Переозвучить с комментарием"),
@@ -465,8 +475,43 @@ async function regenRework() {
 }
 
 function uninstallButton(busy) {
-  return h("button", { class: "btn danger small", disabled: busy,
-    onclick: () => confirm("Удалить русскую озвучку из игры и вернуть оригинал?") && runSteps(["uninstall"]) }, "Удалить озвучку");
+  const info = studio.info;
+  const local = !!(info.stats?.has_audio || info.samples || info.pending_cleanup || info.stats?.by_status?.rejected);
+  const installed = !!info.installed;
+  return h("button", { class: "btn danger small remove-dub", disabled: busy || !(installed || local),
+    title: busy ? "Дождитесь завершения задачи" : installed ? "Вернуть оригинальный звук игры" :
+      local ? "Удалить готовые реплики и пробы" : "Ещё нет записей для удаления",
+    onclick: () => {
+      const gid = studio.gid;
+      const clear = h("input", {type:"checkbox"});
+      const dialog = h("dialog", {class:"remove-dialog", "aria-labelledby":"remove-title"},
+        h("h2", {id:"remove-title"}, installed ? "Вернуть оригинальный звук?" : "Удалить записи и пробы?"),
+        h("strong", {}, games.find(g => g.id === gid)?.name || info.game_name || ""),
+        h("p", {}, installed ? "Закройте игру. RuVoice удалит установленную озвучку и вернёт оригинал." :
+          "Озвучка не установлена. Удалятся все сгенерированные реплики и пробы этого проекта. Файлы игры останутся без изменений."),
+        installed && local && h("label", {class:"radio"}, clear, "Также удалить все записи и пробы из проекта"),
+        h("p", {class:"muted"}, "Переводы и обученные голоса сохранятся. Удалённые записи придётся создать заново."),
+        h("div", {class:"row"},
+          h("button", {class:"btn", autofocus:true, onclick: () => dialog.close()}, "Отмена"),
+          h("button", {class:"btn danger", onclick: async () => {
+            dialog.close();
+            if (gid !== studio.gid) return;
+            player.pause();
+            player.removeAttribute("src");
+            player.load();
+            studio.step = null;
+            studio.tool = null;
+            studio.view = "flow";
+            voicesCache.rows = null;
+            reviewCache.data = null;
+            if (installed && !clear.checked) await runSteps(["uninstall"]);
+            else await run("/clear-dub?restore=" + installed);
+            if (studio.gid === gid) await refreshStudio();
+          }}, installed ? "Вернуть оригинал" : "Удалить записи")));
+      dialog.onclose = () => dialog.remove();
+      document.body.append(dialog);
+      dialog.showModal();
+    }}, "Удалить озвучку");
 }
 
 function stepInstall(info, approved, busy) {
@@ -491,7 +536,7 @@ function stepInstall(info, approved, busy) {
         h("button", { class: "btn small", disabled: busy, onclick: () => run("/restore-originals", {}) }, "Вернуть оригиналы")) : ""),
     [h("button", { class: "btn primary big", disabled: busy || !approved, onclick: () => confirm(`Установить ${approved} реплик в игру?`) && runSteps(["install"]) },
        info.installed ? "Обновить установку" : "Установить в игру"),
-     uninstallButton(busy || !info.installed)],
+     uninstallButton(busy)],
     info.installed ? "done" : "active");
 }
 
@@ -515,7 +560,7 @@ function hardwareCard(info) {
   const missing = rec ? rec.missing.length : 0;
   const chosen = a.preferred !== "auto" ? a.preferred : a.variant;
   const confirmed = a.preferred !== "auto";
-  if (info.prepared && !missing) return "";
+  if (rec && !missing && !rec.no_gpu && !dl.running) return "";
   const gpuNames = (a.gpus || []).join(", ") || "видеокарта не найдена";
   const using = a.device === "cuda" ? `${a.device_name}, ${a.vram_gb} ГБ видеопамяти` : `процессор, ОЗУ ${a.ram_gb ?? "?"} ГБ`;
   // Выбор «видеокарта или процессор» пользователю не нужен — программа решает сама: видеокарта, если она есть
@@ -599,6 +644,7 @@ function modelsWarning() { return ""; }
 // Стенд движков: одни и те же реплики разными вариантами конвейера — цифры здесь, прослушивание на странице прогона
 function settingsPanel(info) {
   if (!info.exists) return "";
+  const busy = Boolean(info.status.running || info.status.queued.length);
   const s = info.settings || {};
   // Сохранить и перерисовать, не сворачивая панели (renderStudioBody хранит раскрытые <details>)
   const save = async patch => {
@@ -627,8 +673,7 @@ function settingsPanel(info) {
         h("button", { class: "btn small", title: "Сохранить готовую озвучку в файл .ruvoice — перенести на другой ПК или поделиться", onclick: () => runSteps(["export"]) }, "📦 Экспорт озвучки"),
         h("button", { class: "btn small", title: "Загрузить файл .ruvoice с готовой озвучкой этой игры", onclick: () => importPackage(studio.gid) }, "📥 Импорт озвучки"),
         info.last_export ? h("button", { class: "btn subtle small", onclick: () => api("POST", projUrl("/open-exports")) }, `Папка с пакетами (${info.last_export.mb} МБ)`) : "",
-        info.installed && uninstallButton(busy),
-        h("button", { class: "btn subtle small", onclick: async () => {
+        h("button", { class: "btn subtle small", disabled: busy || info.installed, onclick: async () => {
           if (!confirm("Удалить проект озвучки (переводы, обученные голоса и сгенерированный звук)? Игра не затрагивается.")) return;
           try { await api("DELETE", projUrl("/project")); closeStudio(); } catch (e) { alert(e.message); }
         } }, "✕ Удалить проект озвучки (переводы и голоса; игра не трогается)"))));
@@ -639,28 +684,78 @@ function settingsPanel(info) {
 // Персонажи: сколько речи, состояние тембра, прослушивание оригинала и русского образца. Всё подбирается само.
 let voicesCache = { gid: null, rows: null, donors: null };
 const TIMBRE_STATE = { trained: ["ok", "тембр обучен"], weak: ["warn", "модель не принята"], training: ["", "ждёт контроля"], none: ["", "не обучен"] };
+function actorImport(busy, reload) {
+  const name = h("input", { placeholder: "Имя диктора", required: true, maxlength: 50 });
+  const entries = [["calm", "Спокойно"], ["angry", "Сердито"], ["sad", "Грустно"], ["happy", "Радостно"], ["fearful", "Испуганно"], ["whisper", "Шёпот"], ["shout", "Крик"]].map(([style, label]) => {
+    const file = h("input", {type:"file", accept:".flac,.wav", required:style === "calm"});
+    const text = h("input", {placeholder:"Точная расшифровка записи", maxlength:500});
+    return { style, file, text, row:h("label", {}, label + (style === "calm" ? " *" : ""), file, text) };
+  });
+  const submit = h("button", {class:"btn primary", disabled:busy}, "Добавить голос");
+  const error = h("div", {class:"error", role:"alert"});
+  const form = h("form", {class:"actor-form"}, name, entries.map(x => x.row), error, submit);
+  form.onsubmit = async e => {
+    e.preventDefault();
+    submit.disabled = true;
+    error.textContent = "";
+    try {
+      const clips = {};
+      for (const {style, file, text} of entries) {
+        const audio = file.files[0];
+        if (!audio) continue;
+        if (audio.size > 6 * 1024 * 1024 || !text.value.trim()) throw Error("Добавьте расшифровку к каждому файлу и проверьте размер.");
+        clips[style] = { text:text.value, audio:await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(reader.result.split(",")[1]);
+          reader.onerror = () => reject(Error("Не удалось прочитать запись"));
+          reader.readAsDataURL(audio);
+        }) };
+      }
+      await api("POST", "/api/donors/import", {name:name.value, clips});
+      voicesCache.donors = null;
+      await reload();
+    } catch (e) { error.textContent = e.message; }
+    finally { submit.disabled = false; }
+  };
+  return h("details", {class:"panel"}, h("summary", {}, "Добавить свой голос"),
+    h("p", {class:"muted"}, "Записи одного диктора с его разрешения. Нужен спокойный образец, остальные по желанию. WAV или FLAC, 2–15 секунд, до 6 МБ. Хранятся на этом компьютере для всех проектов."), form);
+}
+
 function voicesPanel(info, busy) {
   if (!(info.characters || []).length) return "";
-  const box = h("details", { class: "panel" }, h("summary", {}, `Голоса — персонажей: ${info.characters.length}`),
-    h("p", { class: "muted small" }, "Голос каждому персонажу программа подбирает сама. Если реплика попала не к тому персонажу, укажите нужного в пробах или в списке реплик."),
-    h("button", { class: "btn small", onclick: () => { studio.view = "lines"; studio.filters = { status: "", char: "", q: "", offset: 0 }; renderStudio(); } }, "Открыть все реплики"),
-    h("div", { class: "voices-list" }, h("span", { class: "muted small" }, "Загрузка…")));
   const reload = async () => { voicesCache.rows = null; await refreshStudio(); };
+  const box = h("details", { class: "panel" }, h("summary", {}, "Персонажи · " + info.characters.length),
+    h("p", {class:"muted"}, "Сравните оригинал с образцом русского голоса. После выбора обновите пробы персонажа."),
+    actorImport(busy, reload),
+    h("div", {class:"voices-list"}, "Загрузка…"));
   const fill = (rows, donors) => {
     const list = box.querySelector(".voices-list");
-      list.replaceChildren(h("table", { class: "chars voices" },
-      h("thead", {}, h("tr", {}, h("th", {}, "Персонаж"), h("th", { class: "num" }, "Реплик"), h("th", {}, "Голос"), h("th", {}, "Тембр"), h("th", {}, "Послушать"))),
-      h("tbody", {}, rows.map(r => {
-        const [cls, label] = TIMBRE_STATE[r.timbre?.state] || ["", r.timbre?.state];
-        return h("tr", {},
-          h("td", {}, h("b", {}, r.name)),
-          h("td", { class: "num" }, `${r.lines} · ${Math.round(r.seconds / 60)} мин`),
-          h("td", {}, r.voice_type || "—"),
-          h("td", {}, h("span", { class: `pill ${cls}`, title: r.timbre?.reason || "" }, label),
-            r.timbre?.reason && r.timbre.state !== "trained" ? h("div", { class: "muted small" }, r.timbre.reason) : ""),
-          h("td", {}, h("div", { class: "row" }, r.samples.slice(0, 2).map((id, i) => playBtn("orig", id, `Оригинал ${i + 1}`)),
-            r.donor && h("button", { class: "btn play gen", onclick: e => playUrl(e.currentTarget, `/api/donors/audio?id=${encodeURIComponent(r.donor.id)}&style=calm&t=${Date.now()}`) }, "▶ Русский образец"))));
-      }))));
+    list.replaceChildren(...rows.map(r => {
+      const [cls, label] = TIMBRE_STATE[r.timbre?.state] || ["", "Без тембра"];
+      const select = h("select", {"aria-label":"Русский голос для " + r.name, disabled:busy},
+        h("option", {value:"", disabled:true, selected:!r.donor}, "Выберите образец"),
+        donors.map(d => h("option", {value:d.id, selected:d.id === r.donor?.id},
+          (d.name || ((d.gender === "female" ? "Женский" : "Мужской") + " · " +
+          ({adult:"взрослый",young:"молодой",old:"старший"})[d.age])) + " · " + Math.round(d.f0) + " Гц")));
+      const listen = h("button", {class:"btn play gen", disabled:!select.value,
+        onclick:e => playUrl(e.currentTarget, donors.find(d => d.id === select.value).url.calm)}, "▶ Образец");
+      const apply = h("button", {class:"btn", disabled:busy || !select.value, onclick:async () => {
+        apply.disabled = true;
+        try {
+          if (select.value !== r.donor?.id) {
+            await api("POST", projUrl("/voices/donor"), {char:r.id, donor:select.value});
+            voicesCache.rows = null;
+          }
+          await api("POST", projUrl("/samples"), {char:r.id});
+          selectStep(2);
+          await pollStudio();
+        } catch (e) { alert(e.message); apply.disabled = false; }
+      }}, "Обновить пробы");
+      select.onchange = () => { listen.disabled = false; apply.disabled = busy; };
+      return h("div", {class:"voice-row"},
+        h("div", {}, h("strong", {}, r.name), h("div", {class:"muted small"}, r.lines + " реплик · " + label)),
+        select, r.samples.length > 0 && playBtn("orig", r.samples[0], "Оригинал"), listen, apply);
+    }));
   };
   if (voicesCache.gid === studio.gid && voicesCache.rows && voicesCache.donors) fill(voicesCache.rows, voicesCache.donors);
   else Promise.all([api("GET", projUrl("/voices")), voicesCache.donors ? Promise.resolve(voicesCache.donors) : api("GET", "/api/donors")])
@@ -691,9 +786,9 @@ function lineCard(l) {
   const ch = studio.info.characters.find(c => c.id === l.char);
   const flag = l.info?.flag === "long" ? "Русская фраза заметно длиннее оригинала — лучше сократить текст"
     : l.info?.flag === "short" ? "Русская фраза намного короче оригинала — проверьте" : null;
-  const ta = h("textarea", { rows: 2, placeholder: "Русский текст" }, l.ru || "");
+  const ta = h("textarea", { rows: 2, placeholder: "Текст для озвучки", maxlength: 1000 }, l.info?.adaptation || l.ru || "");
   ta.addEventListener("change", async () => {
-    const upd = await api("PATCH", projUrl(`/line?id=${encodeURIComponent(l.id)}`), { ru: ta.value }).catch(e => alert(e.message));
+    const upd = await api("PATCH", projUrl(`/line?id=${encodeURIComponent(l.id)}`), l.ru ? { adaptation: ta.value } : { ru: ta.value }).catch(e => alert(e.message));
     if (upd) { Object.assign(l, upd); card.replaceWith(lineCard(l)); }
   });
   const setStatus = async status => {
@@ -710,20 +805,26 @@ function lineCard(l) {
       h("span", { class: `lstatus st-${l.status}` }, LINE_STATUS[l.status] || l.status),
       l.ru_source === "official" && h("span", { class: "tag" }, "официальный текст"),
       l.ru_source === "user" && h("span", { class: "tag" }, "изменено вами"),
+      l.info?.plan?.style && h("span", {class:"tag"}, ({calm:"Спокойно",angry:"Сердито",sad:"Грустно",happy:"Радостно",fearful:"Испуганно",whisper:"Шёпот",shout:"Крик"})[l.info.plan.style]),
       l.info?.plan && h("span", { class: "tag", title: `источник ${l.info.plan.source}${l.info.plan.donor ? ", донор " + l.info.plan.donor : ""}` },
         l.info.plan.timbre ? "донор + тембр" : (l.info.plan.donor ? "донор" : "клон с записи")),
-      judgeChip(l.info?.judge),
+      l.info?.fit?.requires_review ? h("span", {class:"pill warn"}, "Проверьте на слух") : judgeChip(l.info?.judge),
     (l.info?.fit?.kept || []).length ? h("span", { class: "muted small", title: "Взято из оригинала и вклеено в русскую реплику" }, ` · из оригинала: ${l.info.fit.kept.join(", ")}`) : "",
     l.info?.fit?.room ? h("span", { class: "muted small", title: `Эхо оригинала перенесено: спад ${l.info.fit.room.rt60} с, доля ${l.info.fit.room.wet}, фон ${l.info.fit.room.noise_db} дБ` }, ` · эхо ${l.info.fit.room.rt60} с`) : ""),
     h("div", { class: "line-grid" },
       h("div", {}, h("div", { class: "muted small" }, `Оригинал · ${(l.duration || 0).toFixed(1)} с`),
         h("div", { class: "en" }, l.en || h("i", { class: "muted" }, "текст не распознан")), playBtn("orig", l.id, "Оригинал")),
       h("div", {}, h("div", { class: "muted small" }, l.gen_duration ? `Русский · ${l.gen_duration.toFixed(1)} с${l.info?.speed > 1.01 ? ` · ускорено ×${l.info.speed}` : ""}` : "Русский"),
-        ta,
+        l.ru && h("div", { class: "muted small" }, "Субтитры · ", l.ru),
+        h("label", { class: "spoken" }, "Текст для озвучки", ta),
+        l.info?.delivery?.shorter && h("button", {class:"btn small", onclick: () => {
+          ta.value = l.info.delivery.shorter; ta.dispatchEvent(new Event("change"));
+        }}, "Выбрать короткий вариант — «" + l.info.delivery.shorter + "»"),
+        l.info?.adaptation && h("button", {class:"btn small", onclick: () => { ta.value = l.ru; ta.dispatchEvent(new Event("change")); }}, "Вернуть текст субтитров"),
         h("div", { class: "row" },
-          l.gen && playBtn("gen", l.id, "Русский"),
-          l.gen && l.status !== "approved" && h("button", { class: "btn ok", onclick: () => setStatus("approved") }, "✓ Одобрить"),
-          l.gen && l.status !== "rejected" && h("button", { class: "btn danger", onclick: () => setStatus("rejected") }, "✗ Плохо"),
+          l.gen && playBtn("gen", l.id, l.status === "translated" ? "Прошлая запись" : "Русский"),
+          l.gen && !["approved","translated"].includes(l.status) && h("button", { class: "btn ok", onclick: () => setStatus("approved") }, "✓ Одобрить"),
+          l.gen && !["translated","rejected"].includes(l.status) && h("button", { class: "btn danger", onclick: () => setStatus("rejected") }, "✗ Плохо"),
           l.ru && h("button", { class: "btn", onclick: () => api("POST", projUrl("/regenerate"), { ids: [l.id] }).then(pollStudio) }, l.gen ? "⟳ Заново" : "🎙 Озвучить"),
           l.status !== "skipped" ? h("button", { class: "btn subtle", title: "Не озвучивать эту реплику", onclick: () => setStatus("skipped") }, "Пропустить")
             : h("button", { class: "btn subtle", onclick: () => setStatus(l.ru ? "translated" : "new") }, "Вернуть")))),

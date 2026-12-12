@@ -171,9 +171,44 @@ class Project:
         rework = self.db().execute(
             "SELECT COUNT(*) FROM lines WHERE gen IS NOT NULL AND json_extract(info, '$.judge.verdict') = 'rework'").fetchone()[0]
         return {"total": sum(by.values()), "by_status": by, "rework": rework,
+                "has_audio": bool(self.db().execute("SELECT 1 FROM lines WHERE gen IS NOT NULL LIMIT 1").fetchone()),
                 "seconds": round(sum((r[2] or 0) for r in rows)),
                 "with_official": self.db().execute(
                     "SELECT COUNT(*) FROM lines WHERE ru_official IS NOT NULL AND ru_official != ''").fetchone()[0]}
+
+    def clear_dub(self):
+        """Сбросить результаты синтеза, сохранив переводы, оригиналы и обучение."""
+        with self.lock, self.db() as c:
+            files = {r[0] for r in c.execute("SELECT gen FROM lines WHERE gen IS NOT NULL")}
+            for char in (self.get("samples") or {}).get("chars", []):
+                files.update(item["file"] for item in char.get("items", []) if item.get("file"))
+            files.update(self.get("pending_dub_cleanup") or [])
+            c.execute("""UPDATE lines SET gen=NULL, gen_duration=NULL, error=NULL,
+                         status=CASE WHEN status='skipped' THEN 'skipped'
+                                     WHEN COALESCE(ru,'')='' THEN 'new' ELSE 'translated' END,
+                         info=json_remove(info, '$.judge', '$.fit', '$.flag', '$.fix', '$.fix_history',
+                         '$.plan', '$.engine', '$.timbre', '$.voice_key', '$.reference_policy',
+                         '$.candidate_rank', '$.dry_check', '$.consistency', '$.consistency_floor',
+                         '$.spoken', '$.candidates'), updated=?
+                         WHERE gen IS NOT NULL OR status IN ('generated','approved','rejected')""", (time.time(),))
+            c.execute("DELETE FROM meta WHERE key IN ('samples','prepared_at','last_sample','review')")
+            c.execute("INSERT OR REPLACE INTO meta VALUES ('pending_dub_cleanup', ?)", (json.dumps(sorted(files)),))
+        # Удаляем только указанные в базе записи внутри папок результатов.
+        remaining = []
+        for name in files:
+            path = self.dir / name
+            try:
+                rel = path.resolve().relative_to(self.dir.resolve())
+                if (rel.parts[:1] in (("gen",), ("samples",)) and path.suffix.lower() == ".wav"
+                        and not path.is_symlink()):
+                    path.unlink(missing_ok=True)
+            except ValueError:
+                continue
+            except OSError:
+                remaining.append(name)
+        self.set("pending_dub_cleanup", remaining)
+        if remaining:
+            raise RuntimeError(f"Не удалось удалить файлов: {len(remaining)}. Закройте проигрыватель и повторите удаление.")
 
     # --- персонажи ---
 

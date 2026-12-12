@@ -87,5 +87,58 @@ class StopDeleteTests(PlanCase):
         self.assertEqual(self.p.line("h01")["status"], "generated")
 
 
+class RemoveDubTests(PlanCase):
+    def setUp(self):
+        super().setUp()
+        from ruvoice.adapters.reengine import REEngineAdapter
+        self.adapter = REEngineAdapter()
+        self.jobs._adapter = lambda gid: self.adapter
+        self.jobs._game = lambda gid: {"path": str(self.p.dir)}
+        self.record = self.p.gen_dir / "h00.wav"
+        self.sample = self.p.dir / "samples" / "hero" / "h00.wav"
+        for path in (self.record, self.sample):
+            audio.write(path, tone(1), 16000)
+        self.p.set("samples", {"chars": [{"items": [{"file": "samples/hero/h00.wav"}]}]})
+        self.p.set("voices", {"hero": {"trained": True}})
+        self.p.update_line("h00", gen="gen/h00.wav", status="approved", ru="Привет!",
+                           info={"adaptation": "Привет.", "judge": {"score": 90}})
+
+    def install_patch(self):
+        path = self.p.dir / "re_chunk_000.pak.patch_001.pak"
+        path.write_bytes(b"test patch" * 5)
+        self.p.set("re_installed", {"patch": path.name, "placeholder": True})
+        self.p.set("installed_at", 123)
+        return path
+
+    def test_clear_only_local_results(self):
+        self.jobs._do_clear_dub(self.gid)
+        self.assertFalse(self.record.exists() or self.sample.exists())
+        self.assertTrue((self.p.orig_dir / "h00.wav").exists())
+        self.assertTrue(self.p.get("voices")["hero"]["trained"])
+        row = self.p.line("h00")
+        self.assertEqual((row["status"], row["ru"], row["gen"]), ("translated", "Привет!", None))
+        self.assertEqual(row["info"], {"adaptation": "Привет."})
+        self.assertFalse(self.p.get("samples"))
+
+    def test_restore_only_keeps_dubs(self):
+        path = self.install_patch()
+        self.jobs._do_uninstall(self.gid)
+        self.assertEqual(path.read_bytes(), b"")
+        self.assertTrue(self.record.exists() and self.sample.exists())
+
+    def test_restore_before_clear(self):
+        path = self.install_patch()
+        with self.assertRaises(RuntimeError):
+            self.jobs._do_clear_dub(self.gid)
+        with patch.object(self.adapter, "uninstall", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                self.jobs._do_clear_dub(self.gid, restore=True)
+        self.assertTrue(self.record.exists() and self.sample.exists())
+        self.assertTrue(self.p.get("installed_at"))
+        self.jobs._do_clear_dub(self.gid, restore=True)
+        self.assertEqual(path.read_bytes(), b"")
+        self.assertFalse(self.record.exists() or self.sample.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

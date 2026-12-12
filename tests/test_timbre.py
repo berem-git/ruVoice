@@ -89,7 +89,7 @@ class CalibrateTests(TimbreCase):
         self.pron = {"base": 0.05, "rvc": 0.06}
         self.render_calls = []
 
-        def render(gid, p, char, lines, out_dir, seed=None, plan=None, timbre=True, dry=False):
+        def render(gid, p, char, lines, out_dir, seed=None, plan=None, timbre=True, dry=False, **kwargs):
             self.assertTrue(dry)
             tag = "rvc" if timbre else "base"
             self.render_calls.append(tag)

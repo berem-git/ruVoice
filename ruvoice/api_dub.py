@@ -26,6 +26,7 @@ class Sample(BaseModel):
 
 
 class LineEdit(BaseModel):
+    adaptation: str | None = None
     ru: str | None = None
     status: str | None = None
 
@@ -418,10 +419,18 @@ def create_router(lib: Library, dub: DubJobs) -> APIRouter:
         p.set("timbre_override", over)
         return {"char": char, "override": over.get(char)}
 
+    @r.post("/donors/import")
+    def import_donor(body: dict):
+        from . import donors
+        try:
+            return {"id": donors.import_actor(str(body.get("name") or ""), body.get("clips"))}
+        except (ValueError, RuntimeError, OSError) as exc:
+            raise HTTPException(400, f"Не удалось добавить голос. {exc}") from exc
+
     @r.get("/donors")
     def donors_list():
         from . import donors
-        return [{"id": d["id"], "gender": d["gender"], "age": d.get("age"), "f0": d.get("f0"), "styles": list(d["clips"]),
+        return [{"id": d["id"], "name": d.get("name"), "gender": d["gender"], "age": d.get("age"), "f0": d.get("f0"), "styles": list(d["clips"]),
                  "url": {style: f"/api/donors/audio?id={d['id']}&style={style}" for style in d["clips"]}}
                 for d in donors.load()]
 
@@ -540,6 +549,14 @@ def create_router(lib: Library, dub: DubJobs) -> APIRouter:
         dub.enqueue(gid, "samples", next_variant=bool((body or {}).get("next")), **kw)
         return dub.status(gid)
 
+    @r.post("/projects/{gid:path}/clear-dub")
+    def clear_dub(gid: str, restore: bool = False):
+        _project(gid)
+        if dub.current == gid or dub.status(gid).get("queued"):
+            raise HTTPException(409, "Дождитесь завершения задач проекта")
+        dub.enqueue(gid, "clear_dub", restore=restore)
+        return dub.status(gid)
+
     @r.post("/projects/{gid:path}/restart")
     def restart(gid: str):
         """Начать заново без обучения: сбросить текст и озвучку (кроме правок пользователя), снова подготовить."""
@@ -582,7 +599,21 @@ def create_router(lib: Library, dub: DubJobs) -> APIRouter:
             fields.update(ru=body.ru.strip(), ru_source="user")
             if line["status"] in ("generated", "approved", "rejected", "new", "error"):
                 fields["status"] = "translated"  # текст изменён — нужно озвучить заново
-        if body.status:
+        if body.adaptation is not None or "ru" in fields:
+            if dub.current == gid:
+                raise HTTPException(409, "Сначала дождитесь окончания озвучки")
+            info = dict(line.get("info") or {})
+            for key in ("delivery", "adaptation", "fix", "dry_check", "judge", "candidate_rank", "spoken"):
+                info.pop(key, None)
+            text = (body.adaptation or "").strip()
+            if len(text) > 1000:
+                raise HTTPException(400, "Сократите реплику до 1000 символов")
+            if text and text != fields.get("ru", line["ru"]):
+                info["adaptation"] = text
+            fields["info"] = info
+            if line["status"] != "skipped":
+                fields["status"] = "translated"
+        elif body.status:
             fields["status"] = body.status
         if fields:
             p.update_line(id, **fields)
@@ -607,10 +638,11 @@ def create_router(lib: Library, dub: DubJobs) -> APIRouter:
         p = _project(gid)
         targets = p.lines(ids=body.ids) if body.ids else p.lines(status=body.from_status, char=body.char)
         if body.status == "approved":
-            targets = [l for l in targets if l["gen"]]
+            targets = [l for l in targets if l["gen"] and l["status"] != "translated"]
             if body.min_score is not None:  # только те, что контролёр счёл хорошими
                 targets = [l for l in targets if ((l["info"] or {}).get("judge") or {}).get("score", 0) >= body.min_score
-                           and ((l["info"] or {}).get("judge") or {}).get("verdict") != "rework"]
+                           and ((l["info"] or {}).get("judge") or {}).get("verdict") != "rework"
+                           and not ((l["info"] or {}).get("fit") or {}).get("requires_review")]
         with p.db() as c:
             c.executemany("UPDATE lines SET status=? WHERE id=?", [(body.status, l["id"]) for l in targets])
         if body.status == "rejected" and targets:
@@ -834,6 +866,7 @@ def create_router(lib: Library, dub: DubJobs) -> APIRouter:
             info.update(settings=dub.settings(gid), stats=p.stats(), characters=p.characters(),
                         installed=bool(a and a.is_installed(p, game)) or bool(p.get("installed_at")),
                         installed_count=p.get("installed_count", 0),
+                        pending_cleanup=bool(p.get("pending_dub_cleanup")),
                         originals_purged=p.get("originals_purged"),
                         purge_estimate_mb=round(cleanup.purge_size_cached(p.dir) / 2**20),
                         extracted=bool(p.get("extracted_at")), last_sample=p.get("last_sample", []),

@@ -119,7 +119,7 @@ def pack(dest: Path, version: str) -> Path:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--version', default='1.1.0')
+    parser.add_argument('--version', default='1.2.0')
     parser.add_argument('--output', type=Path, default=None)
     parser.add_argument('--base', type=Path, default=None,
                         help='распакованный прошлый релиз: оттуда берутся runtime/ и tools/ вместо рабочей копии')

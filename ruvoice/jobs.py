@@ -3,6 +3,7 @@ import itertools
 import queue
 import threading
 import time
+from concurrent.futures import Future
 
 from . import detect, scanners
 from .library import Library
@@ -32,6 +33,27 @@ class Jobs:
 
     def analyze(self, gid: str):
         self._put(0, "analyze", gid)
+
+    def recheck(self, gid: str) -> Future:
+        result = Future()
+        self._put(0, "recheck", (gid, result))
+        return result
+
+    def _do_recheck(self, request):
+        gid, result = request
+        if not result.set_running_or_notify_cancel():
+            return
+        try:
+            before = (self.lib.get(gid) or {}).get("analysis") or {}
+            after = self._do_analyze(gid)
+            if after is None:
+                raise ValueError("Игра удалена из библиотеки")
+            fields = ("engine", "middleware", "languages", "files", "size", "formats",
+                      "loose_audio", "exes", "engine_candidates", "truncated")
+            result.set_result({"ok": True, "changed": any(before.get(k) != after.get(k) for k in fields),
+                               "files": after["files"], "truncated": after["truncated"]})
+        except Exception as exc:
+            result.set_exception(exc)
 
     def scan_dir(self, folder: str):
         self._put(1, "scan_dir", folder)
@@ -77,7 +99,9 @@ class Jobs:
         if not g:
             return
         self.message = f"Анализ: {g['name']}"
-        self.lib.update(gid, analysis=detect.analyze(g["path"]))
+        analysis = detect.analyze(g["path"])
+        self.lib.update(gid, analysis=analysis)
+        return analysis
 
     def _do_steam(self, gid: str):
         g = self.lib.get(gid)

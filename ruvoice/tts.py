@@ -95,8 +95,9 @@ def _ru_prompt(ref_audio: str, ref_text: str | None):
     key = (ref_audio, ref_text)
     with _lock:
         if key not in _prompts:
-            # Prompts may contain GPU tensors. Keep only the active reference in VRAM.
-            _prompts.clear()
+            # Только три последние подачи. Повторное кодирование при каждой смене эмоции дорого.
+            if len(_prompts) >= 3:
+                _prompts.pop(next(iter(_prompts)))
             _prompts[key] = _model.create_voice_clone_prompt(ref_audio=ref_audio, ref_text=ref_text or None,
                                                              x_vector_only_mode=not ref_text)[0]
         return _prompts[key]
